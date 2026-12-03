@@ -1008,38 +1008,103 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     };
     Object.defineProperty(window, 'onbeforeunload', { get: function () { return null; }, set: function () {}, configurable: true });
   } catch (e) {}
-  var KEY = 'rdio-sherlock-audio-sink';
-  var contexts = [];
+  var KEY = 'rdio-sherlock-audio-sinks';
+  var OLD_KEY = 'rdio-sherlock-audio-sink';
+  // One entry per AudioContext: { ctx, master, outs: { deviceId: { dest, audio } } }.
+  // A context can only play to one device (the first one chosen); every extra
+  // device gets a copy of the master gain's output, played by a hidden audio
+  // element that is sent to that device. Mute works for all of them because
+  // the copies come from the master gain.
+  var infos = [];
   var masters = [];
   window.__rdioSetMuted = function (on) {
     masters.forEach(function (m) { try { m.gain.value = on ? 0 : 1; } catch (e) {} });
   };
-  function saved() { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
-  function applyCtx(c) {
-    var id = saved();
-    try { if (c.setSinkId) { var p = c.setSinkId(id); if (p && p.catch) p.catch(function () {}); } } catch (e) {}
+  function safe(p) { if (p && p.catch) p.catch(function () {}); }
+  // The chosen outputs: a list of device ids, where '' is the system default.
+  // Never empty (nothing chosen means the system default). The old
+  // single-device setting is picked up here too.
+  function saved() {
+    try {
+      var raw = localStorage.getItem(KEY);
+      var a = raw ? JSON.parse(raw) : null;
+      if (!Array.isArray(a)) { var old = localStorage.getItem(OLD_KEY); a = old ? [old] : []; }
+      var b = [];
+      a.forEach(function (x) { if (typeof x === 'string' && b.indexOf(x) === -1) b.push(x); });
+      return b.length ? b : [''];
+    } catch (e) { return ['']; }
   }
+  function store(ids) {
+    try {
+      localStorage.removeItem(OLD_KEY);
+      if (ids.length === 1 && ids[0] === '') localStorage.removeItem(KEY);
+      else localStorage.setItem(KEY, JSON.stringify(ids));
+    } catch (e) {}
+  }
+  function dropOut(info, id) {
+    var o = info.outs[id];
+    if (!o) return;
+    delete info.outs[id];
+    try { info.master.disconnect(o.dest); } catch (e) {}
+    try { o.audio.pause(); o.audio.srcObject = null; } catch (e) {}
+  }
+  function applyCtx(info) {
+    var ids = saved();
+    var c = info.ctx;
+    try { if (c.setSinkId) safe(c.setSinkId(ids[0])); } catch (e) {}
+    if (!info.master || !c.createMediaStreamDestination) return;
+    var want = ids.slice(1);
+    Object.keys(info.outs).forEach(function (id) {
+      if (want.indexOf(id) === -1) dropOut(info, id);
+    });
+    want.forEach(function (id) {
+      if (info.outs[id]) return;
+      try {
+        var dest = c.createMediaStreamDestination();
+        info.master.connect(dest);
+        var a = new Audio();
+        a.srcObject = dest.stream;
+        info.outs[id] = { dest: dest, audio: a };
+        var go = function () { safe(a.play()); };
+        // a device that has gone away is dropped rather than played on the default
+        var bad = function () { dropOut(info, id); };
+        if (a.setSinkId) { var p = a.setSinkId(id); if (p && p.then) p.then(go, bad); else go(); } else bad();
+      } catch (e) {}
+    });
+  }
+  // The browser can refuse to start an audio element until the page has had a
+  // click; keep nudging any that are paused.
+  setInterval(function () {
+    infos.forEach(function (info) {
+      Object.keys(info.outs).forEach(function (id) {
+        var a = info.outs[id].audio;
+        if (a.paused) safe(a.play());
+      });
+    });
+  }, 3000);
   function applyEl(el) {
-    var id = saved();
-    try { if (el.setSinkId) { var p = el.setSinkId(id); if (p && p.catch) p.catch(function () {}); } } catch (e) {}
+    var id = saved()[0];
+    try { if (el.setSinkId) safe(el.setSinkId(id)); } catch (e) {}
   }
   function wrap(name) {
     var Orig = window[name];
     if (!Orig) return;
     var Wrapped = function (opts) {
       var c = new Orig(opts);
+      var master = null;
       // Route everything through one master gain so the app can mute the
       // scanner's audio (tray Mute, Snooze, Quiet hours) reliably.
       try {
         var real = c.destination;
-        var master = c.createGain();
+        master = c.createGain();
         master.gain.value = window.__rdioMuted ? 0 : 1;
         master.connect(real);
         Object.defineProperty(c, 'destination', { value: master, configurable: true });
         masters.push(master);
-      } catch (e) {}
-      contexts.push(c);
-      applyCtx(c);
+      } catch (e) { master = null; }
+      var info = { ctx: c, master: master, outs: {} };
+      infos.push(info);
+      applyCtx(info);
       return c;
     };
     Wrapped.prototype = Orig.prototype;
@@ -1048,9 +1113,38 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   wrap('AudioContext');
   if (window.webkitAudioContext && window.webkitAudioContext !== window.AudioContext) wrap('webkitAudioContext');
   function applyAll() {
-    contexts.forEach(applyCtx);
+    infos.forEach(applyCtx);
     document.querySelectorAll('audio,video').forEach(applyEl);
   }
+  // Ticks or unticks one output. Unticking the last one falls back to the
+  // system default. Returns the new list of chosen ids.
+  function toggle(id) {
+    var ids = saved();
+    var i = ids.indexOf(id);
+    if (i === -1) ids.push(id); else ids.splice(i, 1);
+    if (!ids.length) ids = [''];
+    store(ids);
+    applyAll();
+    return ids;
+  }
+  window.__rdioToggleAudio = toggle;
+  // For the right-click menu: the outputs that can be chosen, with which are
+  // on. 'named' is false until the page has been allowed to see device names.
+  window.__rdioAudioDevices = function (cb) {
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) { cb([], false); return; }
+      navigator.mediaDevices.enumerateDevices().then(function (all) {
+        var ids = saved(), named = false;
+        var out = [{ id: '', label: 'System default', on: ids.indexOf('') !== -1 }];
+        all.forEach(function (d) {
+          if (d.kind !== 'audiooutput' || d.deviceId === 'default' || d.deviceId === 'communications') return;
+          if (d.label) named = true;
+          out.push({ id: d.deviceId, label: d.label || 'Audio device', on: ids.indexOf(d.deviceId) !== -1 });
+        });
+        cb(out, named);
+      }, function () { cb([], false); });
+    } catch (e) { cb([], false); }
+  };
   var panel = null;
   var expanded = false;
   function removePanel() { if (panel) { panel.remove(); panel = null; } }
@@ -1063,7 +1157,8 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   }
   function row(label, active, onClick) {
     var el = document.createElement('div');
-    el.textContent = (active ? '✓ ' : '') + label;
+    // active: true/false shows a tick box, null shows plain text
+    el.textContent = (active === null ? '' : (active ? '☑ ' : '☐ ')) + label;
     el.style.cssText = 'padding:8px 12px;font-size:13px;color:#f2f2f2;border-radius:5px;cursor:pointer;user-select:none;';
     el.addEventListener('mouseenter', function () { el.style.background = 'rgba(255,255,255,0.10)'; });
     el.addEventListener('mouseleave', function () { el.style.background = 'transparent'; });
@@ -1077,6 +1172,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     return el;
   }
   function show(devices, msg) {
+    var keepScroll = panel ? panel.scrollTop : 0;
     removePanel();
     if (window.__rdioMini && window.__rdioMini.on && !expanded && window.__rdioMini.expand) {
       expanded = true;
@@ -1089,19 +1185,27 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       panel.style.transform = 'none'; panel.style.maxHeight = 'none'; panel.style.minWidth = '0';
     }
     var h = document.createElement('div');
-    h.textContent = 'Audio output';
+    h.textContent = 'Audio outputs (tick one or more)';
     h.style.cssText = 'padding:6px 12px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#aab;';
     panel.appendChild(h);
     var cur = saved();
-    panel.appendChild(row('System default', cur === '', function () { choose(''); }));
+    var n = 0;
+    function addOut(id, label) {
+      n++;
+      panel.appendChild(row('Output ' + n + ' · ' + label, cur.indexOf(id) !== -1, function () {
+        toggle(id);
+        show(devices, msg);
+      }));
+    }
+    addOut('', 'System default');
     var named = false;
     devices.forEach(function (d) {
       if (d.deviceId === 'default' || d.deviceId === 'communications') return;
       if (d.label) named = true;
-      panel.appendChild(row(d.label || 'Audio device', cur === d.deviceId, function () { choose(d.deviceId); }));
+      addOut(d.deviceId, d.label || 'Audio device');
     });
     if (!named && devices.length) {
-      panel.appendChild(row('Show device names…', false, function () {
+      panel.appendChild(row('Show device names…', null, function () {
         navigator.mediaDevices.getUserMedia({ audio: true }).then(function (st) {
           st.getTracks().forEach(function (t) { t.stop(); });
           list();
@@ -1109,13 +1213,9 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       }));
     }
     if (msg) panel.appendChild(note(msg));
-    panel.appendChild(row('Close', false, closePanel));
+    panel.appendChild(row('Close', null, closePanel));
     document.body.appendChild(panel);
-  }
-  function choose(id) {
-    try { if (id) localStorage.setItem(KEY, id); else localStorage.removeItem(KEY); } catch (e) {}
-    applyAll();
-    closePanel();
+    panel.scrollTop = keepScroll;
   }
   function list() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
@@ -1603,10 +1703,53 @@ const INIT_SCRIPT: &str = r##"(function () {
     ctxMenu.appendChild(mkCtxItem(window.__rdioMini && window.__rdioMini.on ? 'Full view' : 'Mini player', function () {
       if (window.__rdioMini) window.__rdioMini.toggle();
     }));
-    ctxMenu.appendChild(mkCtxItem('Audio output\u2026', function () {
+    // Audio outputs: tick as many as you like (Output 1, Output 2, ...).
+    // The list is filled in once the devices are known; the menu stays open
+    // while ticking so several can be switched in one go.
+    var menu = ctxMenu;
+    menu.style.maxWidth = '340px';
+    var outBox = document.createElement('div');
+    menu.appendChild(outBox);
+    menu.appendChild(mkCtxItem('Audio output\u2026', function () {
       if (window.__rdioPickAudio) window.__rdioPickAudio();
     }));
-    document.body.appendChild(ctxMenu);
+    document.body.appendChild(menu);
+    function place() {
+      menu.style.left = Math.max(8, Math.min(e.clientX, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+      menu.style.top = Math.max(8, Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 8)) + 'px';
+    }
+    place();
+    if (window.__rdioAudioDevices) {
+      window.__rdioAudioDevices(function (list, named) {
+        if (ctxMenu !== menu || !named) return;
+        var head = document.createElement('div');
+        head.textContent = 'Audio outputs';
+        head.style.cssText = 'padding:6px 12px 2px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#aab;border-top:1px solid rgba(255,255,255,0.10);margin-top:4px;';
+        outBox.appendChild(head);
+        var els = [];
+        function paintAll() {
+          list.forEach(function (d, i) {
+            els[i].textContent = (d.on ? '\u2611 ' : '\u2610 ') + 'Output ' + (i + 1) + ' \u00b7 ' + d.label;
+          });
+        }
+        list.forEach(function (d, i) {
+          var el = document.createElement('div');
+          el.style.cssText = 'padding:8px 12px;font-size:13px;color:#f2f2f2;border-radius:5px;cursor:pointer;user-select:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+          el.addEventListener('mouseenter', function () { el.style.background = 'rgba(255,255,255,0.10)'; });
+          el.addEventListener('mouseleave', function () { el.style.background = 'transparent'; });
+          el.addEventListener('click', function () {
+            if (!window.__rdioToggleAudio) return;
+            var ids = window.__rdioToggleAudio(d.id);
+            list.forEach(function (x) { x.on = ids.indexOf(x.id) !== -1; });
+            paintAll();
+          });
+          els.push(el);
+          outBox.appendChild(el);
+        });
+        paintAll();
+        place();
+      });
+    }
   });
   document.addEventListener('mousedown', function (e) {
     if (ctxMenu && !ctxMenu.contains(e.target)) closeCtxMenu();
