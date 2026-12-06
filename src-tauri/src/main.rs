@@ -1049,10 +1049,12 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   // linear resampling, so pitch stays right whatever the two rates are. It
   // waits for a little audio before starting (so small hiccups do not cause
   // dropouts), speeds up or slows down by at most 0.3% to stay in step with
-  // the other clock, and throws away old audio if it falls too far behind.
+  // the other clock, throws away old audio if it falls too far behind, and
+  // fades in and out at every start and stop so there are no clicks.
   function makeFeeder(srcRate) {
     var TARGET = 6144, MAX = 24576;
     var q = [], head = 0, frac = 0, avail = 0, primed = false;
+    var lastL = 0, lastR = 0, fade = 0, tailOn = false, tailK = 0;
     // a slow device (for example 16 kHz) needs more source audio per output
     // block, so the buffer grows with it
     function size(n, dstRate) {
@@ -1066,6 +1068,14 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         q.shift(); head = 0; frac = 0;
       }
     }
+    // after running dry: ease the last sound down to silence, then stay silent
+    function tail(outL, outR, i) {
+      for (; i < outL.length; i++) {
+        var g = tailOn ? Math.max(0, 1 - tailK / 48) : 0;
+        outL[i] = lastL * g; outR[i] = lastR * g;
+        if (tailOn && ++tailK >= 48) tailOn = false;
+      }
+    }
     return {
       push: function (l, r) {
         q.push({ l: l, r: r });
@@ -1076,24 +1086,27 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         var n = outL.length, i = 0;
         size(n, dstRate);
         if (!primed) {
-          if (avail < TARGET) { outL.fill(0); outR.fill(0); return; }
+          if (avail < TARGET) { tail(outL, outR, 0); return; }
           trim(TARGET);
-          primed = true;
+          primed = true; fade = 0; tailOn = false;
         }
         var ratio = (srcRate / dstRate) *
           (1 + Math.max(-0.003, Math.min(0.003, (avail - TARGET) / (TARGET * 60))));
         for (; i < n; i++) {
           if (avail < 2) {
-            for (; i < n; i++) { outL[i] = 0; outR[i] = 0; }
-            primed = false;
+            primed = false; tailOn = true; tailK = 0;
+            tail(outL, outR, i);
             return;
           }
           var c = q[0], h = head + 1;
           var nl, nr;
           if (h < c.l.length) { nl = c.l[h]; nr = c.r[h]; }
           else { nl = q[1].l[0]; nr = q[1].r[0]; }
-          outL[i] = c.l[head] + (nl - c.l[head]) * frac;
-          outR[i] = c.r[head] + (nr - c.r[head]) * frac;
+          var g = fade < 64 ? fade / 64 : 1;
+          fade++;
+          lastL = (c.l[head] + (nl - c.l[head]) * frac) * g;
+          lastR = (c.r[head] + (nr - c.r[head]) * frac) * g;
+          outL[i] = lastL; outR[i] = lastR;
           frac += ratio;
           while (frac >= 1 && avail > 0) {
             frac -= 1; head++; avail--;
@@ -1104,50 +1117,183 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     };
   }
   window.__rdioMakeFeeder = makeFeeder;
-  function stopOut(o) {
-    try { o.node.onaudioprocess = null; o.node.disconnect(); } catch (e) {}
-    try { o.ctx.close(); } catch (e) {}
-  }
-  // Keeps the copy of the master gain's audio running only while at least one
-  // extra output exists.
-  function updateTap(info) {
-    var any = Object.keys(info.outs).length > 0;
-    if (any && !info.tap) {
-      try {
-        var t = info.ctx.createScriptProcessor(2048, 2, 2);
-        t.onaudioprocess = function (ev) {
-          var inb = ev.inputBuffer;
-          var l = inb.getChannelData(0);
-          var r = inb.numberOfChannels > 1 ? inb.getChannelData(1) : l;
-          var lc = new Float32Array(l);
-          var rc = r === l ? lc : new Float32Array(r);
-          Object.keys(info.outs).forEach(function (id) { info.outs[id].feeder.push(lc, rc); });
-          try {
-            ev.outputBuffer.getChannelData(0).fill(0);
-            ev.outputBuffer.getChannelData(1).fill(0);
-          } catch (e2) {}
+  // Code for the browser's audio thread (an AudioWorklet), so the page's own
+  // work can never interrupt it. 'rdio-tap' copies the scanner's audio out in
+  // blocks; 'rdio-play' receives them and plays them with the feeder. The two
+  // talk over a MessageChannel directly.
+  function workletModule() {
+    registerProcessor('rdio-tap', class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.ports = {};
+        this.n = 0;
+        this.l = new Float32Array(1024);
+        this.r = new Float32Array(1024);
+        this.zero = new Float32Array(128);
+        var self = this;
+        this.port.onmessage = function (e) {
+          var d = e.data;
+          if (d.add) self.ports[d.id] = d.port;
+          else if (d.remove) {
+            try { self.ports[d.id].close(); } catch (x) {}
+            delete self.ports[d.id];
+          }
         };
-        info.master.connect(t);
-        t.connect(info.real);
-        info.tap = t;
+      }
+      process(inputs) {
+        var inp = inputs[0] || [];
+        var l = inp[0] || this.zero;
+        var r = inp[1] || l;
+        this.l.set(l, this.n);
+        this.r.set(r, this.n);
+        this.n += l.length;
+        if (this.n >= 512) {
+          var m = { l: this.l.slice(0, this.n), r: this.r.slice(0, this.n) };
+          this.n = 0;
+          var ids = Object.keys(this.ports);
+          for (var i = 0; i < ids.length; i++) this.ports[ids[i]].postMessage(m);
+        }
+        return true;
+      }
+    });
+    registerProcessor('rdio-play', class extends AudioWorkletProcessor {
+      constructor(opts) {
+        super();
+        var f = this.f = makeFeeder(opts.processorOptions.srcRate);
+        this.port.onmessage = function (e) {
+          if (e.data && e.data.port) e.data.port.onmessage = function (m) { f.push(m.data.l, m.data.r); };
+        };
+      }
+      process(inputs, outputs) {
+        var o = outputs[0];
+        this.f.pull(o[0], o[1] || o[0], sampleRate);
+        return true;
+      }
+    });
+  }
+  var WORKLET_SRC = 'var makeFeeder = ' + makeFeeder.toString() + ';\n(' + workletModule.toString() + ')();';
+  function loadWorklet(ctx) {
+    if (ctx.__rdioWl) return ctx.__rdioWl;
+    var p;
+    try {
+      if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined' || !window.Blob || !window.URL || !URL.createObjectURL) {
+        p = Promise.resolve(false);
+      } else {
+        var url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'text/javascript' }));
+        p = ctx.audioWorklet.addModule(url).then(function () { return true; }, function () { return false; });
+      }
+    } catch (e) { p = Promise.resolve(false); }
+    try { ctx.__rdioWl = p; } catch (e) {}
+    return p;
+  }
+  var uid = 0;
+  // The copy of the scanner's audio: one tap per scanner context, sending to
+  // every extra output. Runs on the audio thread when the page allows it, and
+  // on the page's own thread (bigger blocks) otherwise.
+  function makeTap(info, ok) {
+    if (ok) {
+      try {
+        var n = new AudioWorkletNode(info.ctx, 'rdio-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2] });
+        info.master.connect(n);
+        n.connect(info.real);
+        return {
+          add: function (o) { n.port.postMessage({ add: true, id: o.id, port: o.ch.port1 }, [o.ch.port1]); },
+          remove: function (o) { try { n.port.postMessage({ remove: true, id: o.id }); } catch (e) {} },
+          stop: function () { try { info.master.disconnect(n); n.disconnect(); } catch (e) {} }
+        };
       } catch (e) {}
-    } else if (!any && info.tap) {
-      try { info.tap.onaudioprocess = null; info.master.disconnect(info.tap); info.tap.disconnect(); } catch (e) {}
-      info.tap = null;
     }
+    try {
+      var t = info.ctx.createScriptProcessor(4096, 2, 2);
+      var live = {};
+      t.onaudioprocess = function (ev) {
+        var inb = ev.inputBuffer;
+        var l = inb.getChannelData(0);
+        var r = inb.numberOfChannels > 1 ? inb.getChannelData(1) : l;
+        var m = { l: new Float32Array(l), r: r === l ? null : new Float32Array(r) };
+        if (!m.r) m.r = m.l;
+        Object.keys(live).forEach(function (id) { try { live[id].ch.port1.postMessage(m); } catch (e2) {} });
+        try {
+          ev.outputBuffer.getChannelData(0).fill(0);
+          ev.outputBuffer.getChannelData(1).fill(0);
+        } catch (e3) {}
+      };
+      info.master.connect(t);
+      t.connect(info.real);
+      return {
+        add: function (o) { live[o.id] = o; },
+        remove: function (o) { delete live[o.id]; try { o.ch.port1.close(); } catch (e) {} },
+        stop: function () { try { t.onaudioprocess = null; info.master.disconnect(t); t.disconnect(); } catch (e) {} }
+      };
+    } catch (e) {}
+    return null;
+  }
+  function ensureTap(info) {
+    if (info.tap || info.tapPending) return;
+    info.tapPending = true;
+    loadWorklet(info.ctx).then(function (ok) {
+      info.tapPending = false;
+      if (info.tap || !Object.keys(info.outs).length) return;
+      var tap = makeTap(info, ok);
+      if (!tap) return;
+      info.tap = tap;
+      Object.keys(info.outs).forEach(function (id) { tap.add(info.outs[id]); });
+    });
+  }
+  function stopTap(info) {
+    if (!info.tap) return;
+    info.tap.stop();
+    info.tap = null;
+  }
+  // Starts playing one extra output: on the audio thread when possible.
+  function startOut(o) {
+    var ec = o.ctx;
+    loadWorklet(ec).then(function (ok) {
+      if (o.dead) return;
+      if (ok) {
+        try {
+          var node = new AudioWorkletNode(ec, 'rdio-play', {
+            numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
+            processorOptions: { srcRate: o.srcRate }
+          });
+          node.connect(ec.destination);
+          node.port.postMessage({ port: o.ch.port2 }, [o.ch.port2]);
+          o.node = node;
+          return;
+        } catch (e) {}
+      }
+      try {
+        var f = makeFeeder(o.srcRate);
+        var sp = ec.createScriptProcessor(4096, 0, 2);
+        sp.onaudioprocess = function (ev) {
+          f.pull(ev.outputBuffer.getChannelData(0), ev.outputBuffer.getChannelData(1), ec.sampleRate);
+        };
+        sp.connect(ec.destination);
+        o.ch.port2.onmessage = function (m) { f.push(m.data.l, m.data.r); };
+        o.node = sp;
+      } catch (e) {}
+    });
+  }
+  function stopOut(o) {
+    o.dead = true;
+    try { o.node.onaudioprocess = null; } catch (e) {}
+    try { o.node.disconnect(); } catch (e) {}
+    try { o.ch.port2.close(); } catch (e) {}
+    try { o.ctx.close(); } catch (e) {}
   }
   function dropOut(info, id) {
     var o = info.outs[id];
     if (!o) return;
     delete info.outs[id];
+    if (info.tap) info.tap.remove(o);
     stopOut(o);
-    updateTap(info);
+    if (!Object.keys(info.outs).length) stopTap(info);
   }
   function applyCtx(info) {
     var ids = saved();
     var c = info.ctx;
     try { if (c.setSinkId) safe(c.setSinkId(ids[0])); } catch (e) {}
-    if (!info.master || !info.real || !c.createScriptProcessor || !RealAC) return;
+    if (!info.master || !info.real || !RealAC || typeof MessageChannel === 'undefined') return;
     var want = ids.slice(1);
     Object.keys(info.outs).forEach(function (id) {
       if (want.indexOf(id) === -1) dropOut(info, id);
@@ -1156,15 +1302,10 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       if (info.outs[id]) return;
       try {
         var ec = new RealAC({ latencyHint: 'interactive' });
-        var f = makeFeeder(c.sampleRate);
-        var sp = ec.createScriptProcessor(2048, 0, 2);
-        sp.onaudioprocess = function (ev) {
-          f.pull(ev.outputBuffer.getChannelData(0), ev.outputBuffer.getChannelData(1), ec.sampleRate);
-        };
-        sp.connect(ec.destination);
-        var o = { ctx: ec, node: sp, feeder: f };
+        var o = { id: 'o' + (++uid), ctx: ec, ch: new MessageChannel(), srcRate: c.sampleRate, node: null, dead: false };
         info.outs[id] = o;
-        updateTap(info);
+        startOut(o);
+        if (info.tap) info.tap.add(o); else ensureTap(info);
         // a device that has gone away is dropped rather than played on the default
         var bad = function () { if (info.outs[id] === o) dropOut(info, id); };
         if (ec.setSinkId) {
@@ -1205,7 +1346,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         Object.defineProperty(c, 'destination', { value: master, configurable: true });
         masters.push(master);
       } catch (e) { master = null; }
-      var info = { ctx: c, master: master, real: real, tap: null, outs: {} };
+      var info = { ctx: c, master: master, real: real, tap: null, tapPending: false, outs: {} };
       infos.push(info);
       applyCtx(info);
       return c;
