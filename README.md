@@ -44,7 +44,7 @@ And yes, before anyone complains - this app was coded primarily by AI, but has b
 - **Mini-player** — a compact notification-style box showing the current call. Change the opacity and leave it sit, drag it wherever you want, or enable pop-up mode and it will only appear during active calls.
 - **Last call in the tray tooltip** — hover the tray icon while idle to see the last talkgroup heard and when
 - **Start on login** — an optional tray-menu checkbox registers the app with Windows startup
-- **Multiple audio outputs** — play to several speakers or headphones at the same time. Right-click the window and tick as many outputs as you like (Output 1, Output 2, …); the choice is remembered. Extra outputs can run a fraction of a second behind the first one
+- **Multiple audio outputs** — play to several speakers or headphones at the same time. Right-click the window and tick as many outputs as you like (Output 1, Output 2, …); the choice is remembered. Extra outputs run about a fifth of a second behind the first one
 - **Tray controls** — Mute, Snooze, Quiet hours, Mini player, Audio output, Startup options, Updates, Servers.
 
 ## Using it

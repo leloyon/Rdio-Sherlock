@@ -1010,11 +1010,14 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   } catch (e) {}
   var KEY = 'rdio-sherlock-audio-sinks';
   var OLD_KEY = 'rdio-sherlock-audio-sink';
-  // One entry per AudioContext: { ctx, master, outs: { deviceId: { dest, audio } } }.
-  // A context can only play to one device (the first one chosen); every extra
-  // device gets a copy of the master gain's output, played by a hidden audio
-  // element that is sent to that device. Mute works for all of them because
-  // the copies come from the master gain.
+  // One entry per AudioContext: { ctx, master, real, tap, outs: { deviceId: out } }.
+  // A context can only play to one device (the first one chosen). For every
+  // extra device the audio is copied off the master gain and played by a
+  // separate AudioContext of its own, opened on that device, so each device
+  // keeps its own clock. A small buffer (the feeder) converts between the two
+  // sample rates and absorbs clock drift. Mute works for all of them because
+  // the copy is taken after the master gain.
+  var RealAC = window.AudioContext || window.webkitAudioContext;
   var infos = [];
   var masters = [];
   window.__rdioSetMuted = function (on) {
@@ -1041,18 +1044,110 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       else localStorage.setItem(KEY, JSON.stringify(ids));
     } catch (e) {}
   }
+  // Hands audio from one clock to another. push() takes blocks at the source
+  // sample rate; pull() fills an output block at the device's own rate with
+  // linear resampling, so pitch stays right whatever the two rates are. It
+  // waits for a little audio before starting (so small hiccups do not cause
+  // dropouts), speeds up or slows down by at most 0.3% to stay in step with
+  // the other clock, and throws away old audio if it falls too far behind.
+  function makeFeeder(srcRate) {
+    var TARGET = 6144, MAX = 24576;
+    var q = [], head = 0, frac = 0, avail = 0, primed = false;
+    // a slow device (for example 16 kHz) needs more source audio per output
+    // block, so the buffer grows with it
+    function size(n, dstRate) {
+      var need = Math.ceil(n * srcRate / dstRate) * 2 + 2048;
+      TARGET = Math.max(6144, need);
+      MAX = TARGET * 4;
+    }
+    function trim(limit) {
+      while (q.length > 1 && avail - (q[0].l.length - head) >= limit) {
+        avail -= q[0].l.length - head;
+        q.shift(); head = 0; frac = 0;
+      }
+    }
+    return {
+      push: function (l, r) {
+        q.push({ l: l, r: r });
+        avail += l.length;
+        if (avail > MAX) trim(TARGET);
+      },
+      pull: function (outL, outR, dstRate) {
+        var n = outL.length, i = 0;
+        size(n, dstRate);
+        if (!primed) {
+          if (avail < TARGET) { outL.fill(0); outR.fill(0); return; }
+          trim(TARGET);
+          primed = true;
+        }
+        var ratio = (srcRate / dstRate) *
+          (1 + Math.max(-0.003, Math.min(0.003, (avail - TARGET) / (TARGET * 60))));
+        for (; i < n; i++) {
+          if (avail < 2) {
+            for (; i < n; i++) { outL[i] = 0; outR[i] = 0; }
+            primed = false;
+            return;
+          }
+          var c = q[0], h = head + 1;
+          var nl, nr;
+          if (h < c.l.length) { nl = c.l[h]; nr = c.r[h]; }
+          else { nl = q[1].l[0]; nr = q[1].r[0]; }
+          outL[i] = c.l[head] + (nl - c.l[head]) * frac;
+          outR[i] = c.r[head] + (nr - c.r[head]) * frac;
+          frac += ratio;
+          while (frac >= 1 && avail > 0) {
+            frac -= 1; head++; avail--;
+            if (head >= q[0].l.length) { q.shift(); head = 0; }
+          }
+        }
+      }
+    };
+  }
+  window.__rdioMakeFeeder = makeFeeder;
+  function stopOut(o) {
+    try { o.node.onaudioprocess = null; o.node.disconnect(); } catch (e) {}
+    try { o.ctx.close(); } catch (e) {}
+  }
+  // Keeps the copy of the master gain's audio running only while at least one
+  // extra output exists.
+  function updateTap(info) {
+    var any = Object.keys(info.outs).length > 0;
+    if (any && !info.tap) {
+      try {
+        var t = info.ctx.createScriptProcessor(2048, 2, 2);
+        t.onaudioprocess = function (ev) {
+          var inb = ev.inputBuffer;
+          var l = inb.getChannelData(0);
+          var r = inb.numberOfChannels > 1 ? inb.getChannelData(1) : l;
+          var lc = new Float32Array(l);
+          var rc = r === l ? lc : new Float32Array(r);
+          Object.keys(info.outs).forEach(function (id) { info.outs[id].feeder.push(lc, rc); });
+          try {
+            ev.outputBuffer.getChannelData(0).fill(0);
+            ev.outputBuffer.getChannelData(1).fill(0);
+          } catch (e2) {}
+        };
+        info.master.connect(t);
+        t.connect(info.real);
+        info.tap = t;
+      } catch (e) {}
+    } else if (!any && info.tap) {
+      try { info.tap.onaudioprocess = null; info.master.disconnect(info.tap); info.tap.disconnect(); } catch (e) {}
+      info.tap = null;
+    }
+  }
   function dropOut(info, id) {
     var o = info.outs[id];
     if (!o) return;
     delete info.outs[id];
-    try { info.master.disconnect(o.dest); } catch (e) {}
-    try { o.audio.pause(); o.audio.srcObject = null; } catch (e) {}
+    stopOut(o);
+    updateTap(info);
   }
   function applyCtx(info) {
     var ids = saved();
     var c = info.ctx;
     try { if (c.setSinkId) safe(c.setSinkId(ids[0])); } catch (e) {}
-    if (!info.master || !c.createMediaStreamDestination) return;
+    if (!info.master || !info.real || !c.createScriptProcessor || !RealAC) return;
     var want = ids.slice(1);
     Object.keys(info.outs).forEach(function (id) {
       if (want.indexOf(id) === -1) dropOut(info, id);
@@ -1060,25 +1155,32 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     want.forEach(function (id) {
       if (info.outs[id]) return;
       try {
-        var dest = c.createMediaStreamDestination();
-        info.master.connect(dest);
-        var a = new Audio();
-        a.srcObject = dest.stream;
-        info.outs[id] = { dest: dest, audio: a };
-        var go = function () { safe(a.play()); };
+        var ec = new RealAC({ latencyHint: 'interactive' });
+        var f = makeFeeder(c.sampleRate);
+        var sp = ec.createScriptProcessor(2048, 0, 2);
+        sp.onaudioprocess = function (ev) {
+          f.pull(ev.outputBuffer.getChannelData(0), ev.outputBuffer.getChannelData(1), ec.sampleRate);
+        };
+        sp.connect(ec.destination);
+        var o = { ctx: ec, node: sp, feeder: f };
+        info.outs[id] = o;
+        updateTap(info);
         // a device that has gone away is dropped rather than played on the default
-        var bad = function () { dropOut(info, id); };
-        if (a.setSinkId) { var p = a.setSinkId(id); if (p && p.then) p.then(go, bad); else go(); } else bad();
+        var bad = function () { if (info.outs[id] === o) dropOut(info, id); };
+        if (ec.setSinkId) {
+          var p = ec.setSinkId(id);
+          if (p && p.then) p.then(function () { safe(ec.resume()); }, bad); else safe(ec.resume());
+        } else bad();
       } catch (e) {}
     });
   }
-  // The browser can refuse to start an audio element until the page has had a
-  // click; keep nudging any that are paused.
+  // The browser can keep a context suspended until the page has had a click;
+  // keep nudging any extra output that is not running.
   setInterval(function () {
     infos.forEach(function (info) {
       Object.keys(info.outs).forEach(function (id) {
-        var a = info.outs[id].audio;
-        if (a.paused) safe(a.play());
+        var ec = info.outs[id].ctx;
+        if (ec.state === 'suspended') safe(ec.resume());
       });
     });
   }, 3000);
@@ -1092,17 +1194,18 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     var Wrapped = function (opts) {
       var c = new Orig(opts);
       var master = null;
+      var real = null;
       // Route everything through one master gain so the app can mute the
       // scanner's audio (tray Mute, Snooze, Quiet hours) reliably.
       try {
-        var real = c.destination;
+        real = c.destination;
         master = c.createGain();
         master.gain.value = window.__rdioMuted ? 0 : 1;
         master.connect(real);
         Object.defineProperty(c, 'destination', { value: master, configurable: true });
         masters.push(master);
       } catch (e) { master = null; }
-      var info = { ctx: c, master: master, outs: {} };
+      var info = { ctx: c, master: master, real: real, tap: null, outs: {} };
       infos.push(info);
       applyCtx(info);
       return c;
