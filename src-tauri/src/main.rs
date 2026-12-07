@@ -253,16 +253,34 @@ fn sync_mute<R: Runtime>(app: &AppHandle<R>) -> bool {
 fn push_state<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.eval(&format!(
-            "window.__rdioPrefs={{autoLive:{},miniCorner:{},miniOpacity:{},popup:{}}};",
+            "window.__rdioPrefs={{autoLive:{},miniCorner:{},miniOpacity:{},popup:{},startMini:{},muted:{},snoozeLeft:{},quiet:{}}};if(window.__rdioPrefsChanged)window.__rdioPrefsChanged();",
             AUTO_LIVE.load(Ordering::SeqCst),
             MINI_CORNER.load(Ordering::SeqCst),
             MINI_OPACITY.load(Ordering::SeqCst),
-            POPUP.load(Ordering::SeqCst)
+            POPUP.load(Ordering::SeqCst),
+            START_MINI.load(Ordering::SeqCst),
+            MUTED.load(Ordering::SeqCst),
+            snooze_minutes_left(),
+            format!(
+                "'{}'",
+                quiet_text(app).chars().filter(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '-').collect::<String>()
+            )
         ));
         if EFFECTIVE_MUTE.load(Ordering::SeqCst) {
             let _ = w.eval(MUTE_JS);
         }
     }
+}
+
+/// Only these menu actions may be requested by the page (the mini player).
+fn mini_action_allowed(id: &str) -> bool {
+    matches!(id, "mute" | "snooze_off" | "quiet_off" | "start_mini" | "popup")
+        || id.strip_prefix("snooze_").map_or(false, |m| matches!(m, "15" | "30" | "60" | "120"))
+        || id.strip_prefix("opa:").map_or(false, |m| matches!(m, "100" | "85" | "70" | "50"))
+        || id.strip_prefix("corner:").map_or(false, |m| matches!(m, "0" | "1" | "2" | "3" | "4" | "5" | "6"))
+        || id.strip_prefix("quiet:").map_or(false, |m| {
+            matches!(m, "21:00-06:00" | "22:00-06:00" | "23:00-07:00" | "00:00-06:00" | "00:00-08:00")
+        })
 }
 
 fn load_u32<R: Runtime>(app: &AppHandle<R>, name: &str, default: u32) -> u32 {
@@ -688,7 +706,7 @@ const MINI_SCRIPT: &str = r##"(function () {
     try { window.__TAURI__.event.emit('rdio-mini-state', on); } catch (e) {}
   }
   emitMini(false);
-  var overlay = null, mainEl = null, subEl = null, dot = null, timer = null;
+  var overlay = null, mainEl = null, subEl = null, dot = null, timer = null, volEl = null, volIcon = null;
   var lastCall = '';
   var recent = [];
   var curName = '';
@@ -782,6 +800,18 @@ const MINI_SCRIPT: &str = r##"(function () {
       overlay.style.boxShadow = 'inset 4px 0 0 transparent';
     }
   }
+  function syncVolIcon() {
+    if (!volIcon || !volEl) return;
+    var v = volEl.value / 100;
+    volIcon.textContent = (window.__rdioMuted || v === 0) ? '\uD83D\uDD07' : (v < 0.4 ? '\uD83D\uDD08' : (v < 0.75 ? '\uD83D\uDD09' : '\uD83D\uDD0A'));
+    volIcon.title = window.__rdioMuted ? 'Muted (click to unmute)' : 'Mute';
+    volEl.style.opacity = window.__rdioMuted ? '0.45' : '1';
+  }
+  function syncVol() {
+    if (!volEl) return;
+    if (window.__rdioGetVolume && document.activeElement !== volEl) volEl.value = String(Math.round(window.__rdioGetVolume() * 100));
+    syncVolIcon();
+  }
   function build() {
     overlay = document.createElement('div');
     overlay.id = 'rdio-mini';
@@ -812,6 +842,33 @@ const MINI_SCRIPT: &str = r##"(function () {
     subEl.style.cssText = 'margin-top:3px;font-size:12px;color:#8e9bb0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
     [col, mainEl, subEl].forEach(function (el) { el.setAttribute('data-tauri-drag-region', ''); });
     col.appendChild(mainEl); col.appendChild(subEl);
+    // small volume slider (the icon mutes / unmutes)
+    var volRow = document.createElement('div');
+    volRow.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:6px;';
+    volIcon = document.createElement('button');
+    volIcon.type = 'button';
+    volIcon.style.cssText = 'flex:none;width:22px;height:20px;padding:0;border:0;background:transparent;color:#aeb9cb;font-size:14px;line-height:1;cursor:pointer;';
+    volIcon.addEventListener('click', function (e) {
+      e.stopPropagation();
+      act((prefs().snoozeLeft || 0) > 0 ? 'snooze_off' : 'mute');
+    });
+    volEl = document.createElement('input');
+    volEl.type = 'range'; volEl.min = '0'; volEl.max = '100'; volEl.step = '1';
+    volEl.title = 'Volume';
+    volEl.style.cssText = 'flex:1;max-width:170px;height:14px;margin:0;accent-color:#6aa8ff;cursor:pointer;';
+    volEl.addEventListener('input', function () {
+      if (window.__rdioSetVolume) window.__rdioSetVolume(volEl.value / 100, false);
+      syncVolIcon();
+    });
+    volEl.addEventListener('change', function () {
+      if (window.__rdioSetVolume) window.__rdioSetVolume(volEl.value / 100, true);
+    });
+    ['mousedown', 'click', 'dblclick', 'contextmenu'].forEach(function (n) {
+      volRow.addEventListener(n, function (e) { if (n === 'contextmenu') return; e.stopPropagation(); });
+    });
+    volRow.appendChild(volIcon); volRow.appendChild(volEl);
+    col.appendChild(volRow);
+    syncVol();
     var exp = document.createElement('button');
     exp.type = 'button';
     exp.textContent = '⤢';
@@ -823,7 +880,7 @@ const MINI_SCRIPT: &str = r##"(function () {
     overlay.appendChild(dot); overlay.appendChild(col); overlay.appendChild(exp);
     (document.body || document.documentElement).appendChild(overlay);
     update();
-    timer = setInterval(update, 700);
+    timer = setInterval(function () { update(); syncVol(); }, 700);
   }
   function resizeTo(w, h) {
     var t = api();
@@ -869,40 +926,111 @@ const MINI_SCRIPT: &str = r##"(function () {
   }
   window.addEventListener('click', touched, true);
   window.addEventListener('contextmenu', touched, true);
-  var qm = null;
-  function closeQuick() { if (qm) { qm.remove(); qm = null; emitHold(false); } }
+  var qm = null, qmBody = null, openSec = '', menuExpanded = false;
+  function closeQuick() {
+    if (!qm) return;
+    qm.remove(); qm = null; qmBody = null; openSec = '';
+    if (menuExpanded) { menuExpanded = false; state.expand(false); }
+    else emitHold(false);
+  }
+  function act(id) {
+    try { window.__TAURI__.event.emit('rdio-mini-action', id); } catch (e) {}
+  }
+  function prefs() { return window.__rdioPrefs || {}; }
+  var CORNERS = [[0, "Don't move it"], [1, 'Top left'], [5, 'Top center'], [2, 'Top right'], [3, 'Bottom left'], [6, 'Bottom center'], [4, 'Bottom right']];
+  var QUIETS = [['21:00-06:00', '9 PM – 6 AM'], ['22:00-06:00', '10 PM – 6 AM'], ['23:00-07:00', '11 PM – 7 AM'], ['00:00-06:00', 'Midnight – 6 AM'], ['00:00-08:00', 'Midnight – 8 AM']];
+  function mrow(label, opts) {
+    opts = opts || {};
+    var el = document.createElement('div');
+    el.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:6px;font-size:13px;color:#f2f5fa;cursor:pointer;' + (opts.sub ? 'padding-left:24px;' : '');
+    var l = document.createElement('span');
+    l.textContent = (opts.check === undefined ? '' : (opts.check ? '☑ ' : '☐ ')) + label;
+    el.appendChild(l);
+    if (opts.status !== undefined || opts.arrow) {
+      var r = document.createElement('span');
+      r.style.cssText = 'font-size:12px;color:#8e9bb0;white-space:nowrap;';
+      r.textContent = (opts.status || '') + (opts.arrow ? (opts.status ? '  ' : '') + (opts.open ? '▾' : '▸') : '');
+      el.appendChild(r);
+    }
+    if (opts.head) {
+      el.style.cssText += 'cursor:default;color:#8e9bb0;font-size:11px;letter-spacing:.06em;text-transform:uppercase;padding-top:9px;';
+    } else {
+      el.addEventListener('mouseenter', function () { el.style.background = 'rgba(255,255,255,0.10)'; });
+      el.addEventListener('mouseleave', function () { el.style.background = 'transparent'; });
+      el.addEventListener('click', function (e) { e.stopPropagation(); opts.fn(); });
+    }
+    return el;
+  }
+  function renderMenu() {
+    if (!qm || !qmBody) return;
+    var P = prefs();
+    var keep = qmBody.scrollTop;
+    qmBody.textContent = '';
+    function section(id, label, status, build) {
+      var open = openSec === id;
+      qmBody.appendChild(mrow(label, { status: status, arrow: true, open: open, fn: function () { openSec = open ? '' : id; renderMenu(); } }));
+      if (open) build();
+    }
+    qmBody.appendChild(mrow(P.muted ? 'Unmute' : 'Mute', { fn: function () { act('mute'); } }));
+    var sl = P.snoozeLeft || 0;
+    section('snooze', 'Snooze', sl > 0 ? sl + ' min left' : '', function () {
+      [['snooze_15', '15 minutes'], ['snooze_30', '30 minutes'], ['snooze_60', '1 hour'], ['snooze_120', '2 hours']].forEach(function (x) {
+        qmBody.appendChild(mrow(x[1], { sub: true, fn: function () { act(x[0]); } }));
+      });
+      if (sl > 0) qmBody.appendChild(mrow('Cancel snooze', { sub: true, fn: function () { act('snooze_off'); } }));
+    });
+    var q = P.quiet || 'off';
+    var qlabel = 'Off';
+    QUIETS.forEach(function (x) { if (x[0] === q) qlabel = x[1]; });
+    if (q !== 'off' && qlabel === 'Off') qlabel = 'Custom';
+    section('quiet', 'Quiet hours', qlabel, function () {
+      QUIETS.forEach(function (x) {
+        qmBody.appendChild(mrow(x[1], { sub: true, check: q === x[0], fn: function () { act('quiet:' + x[0]); } }));
+      });
+      qmBody.appendChild(mrow('Off', { sub: true, check: q === 'off', fn: function () { act('quiet_off'); } }));
+    });
+    var op = P.miniOpacity || 100;
+    section('opacity', 'Opacity', op + '%', function () {
+      [100, 85, 70, 50].forEach(function (v) {
+        qmBody.appendChild(mrow(v + '%', { sub: true, check: op === v, fn: function () { act('opa:' + v); } }));
+      });
+    });
+    section('mini', 'Mini player', '', function () {
+      qmBody.appendChild(mrow('Pop-up mode', { sub: true, check: !!P.popup, fn: function () { act('popup'); } }));
+      qmBody.appendChild(mrow('Start as mini player', { sub: true, check: !!P.startMini, fn: function () { act('start_mini'); } }));
+      qmBody.appendChild(mrow('Opens in', { sub: true, head: true }));
+      var cur = P.miniCorner || 0;
+      CORNERS.forEach(function (c) {
+        qmBody.appendChild(mrow(c[1], { sub: true, check: cur === c[0], fn: function () { act('corner:' + c[0]); } }));
+      });
+      qmBody.appendChild(mrow('Full view', { sub: true, fn: function () { closeQuick(); state.exit(); } }));
+    });
+    qmBody.appendChild(mrow('Audio output…', { fn: function () {
+      closeQuick();
+      setTimeout(function () { try { window.__rdioPickAudio(); } catch (e) {} }, 300);
+    } }));
+    qmBody.scrollTop = keep;
+  }
   // The normal right-click menu is taller than the mini window, so the mini
-  // player shows a compact row of the few things that make sense here.
+  // player has its own: the window grows while it is open.
   function quickMenu() {
     closeQuick();
     if (!overlay) return;
     qm = document.createElement('div');
-    emitHold(true);
-    qm.style.cssText = 'position:absolute;inset:0;box-sizing:border-box;padding:28px 12px 12px;display:flex;flex-direction:column;gap:6px;justify-content:center;background:rgba(13,17,25,0.98);user-select:none;-webkit-user-select:none;';
-    var row = document.createElement('div');
-    row.style.cssText = 'display:flex;gap:8px;';
-    var hint = document.createElement('div');
-    hint.textContent = 'Click anywhere (even outside), right-click again or press Esc to close';
-    hint.style.cssText = 'font-size:11px;color:#8e9bb0;text-align:center;';
-    row.appendChild(pill('Full view', function () { closeQuick(); state.exit(); }));
-    var steps = [100, 85, 70, 50];
-    var curOp = (window.__rdioPrefs && window.__rdioPrefs.miniOpacity) || 100;
-    var opBtn = pill('Opacity ' + curOp + '%', function () {
-      var i = steps.indexOf(curOp);
-      curOp = steps[(i + 1) % steps.length];
-      opBtn.textContent = 'Opacity ' + curOp + '%';
-      try {
-        if (window.__rdioPrefs) window.__rdioPrefs.miniOpacity = curOp;
-        window.__TAURI__.event.emit('rdio-mini-opacity', curOp);
-      } catch (e) {}
-    });
-    row.appendChild(opBtn);
-    qm.appendChild(row);
-    qm.appendChild(hint);
-    qm.addEventListener('click', closeQuick);
+    qm.style.cssText = 'position:absolute;inset:0;box-sizing:border-box;padding:8px;display:flex;flex-direction:column;background:#0d1119;user-select:none;-webkit-user-select:none;font-family:-apple-system,"Segoe UI",Roboto,sans-serif;';
+    var top = document.createElement('div');
+    top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:2px 6px 6px;font-size:11px;color:#8e9bb0;';
+    top.textContent = 'Right-click again or press Esc to close';
+    qmBody = document.createElement('div');
+    qmBody.style.cssText = 'flex:1;overflow-y:auto;min-height:0;';
+    qm.appendChild(top); qm.appendChild(qmBody);
     qm.addEventListener('contextmenu', function (e) { e.preventDefault(); e.stopPropagation(); closeQuick(); });
     overlay.appendChild(qm);
+    menuExpanded = true;
+    state.expand(true, 400);
+    renderMenu();
   }
+  window.__rdioPrefsChanged = function () { renderMenu(); syncVol(); };
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeQuick(); });
   // clicking outside the window (another app, the desktop) also closes it
   window.addEventListener('blur', closeQuick);
@@ -922,8 +1050,8 @@ const MINI_SCRIPT: &str = r##"(function () {
   // Panels such as the audio output list need more room than the mini card:
   // the window grows while one is open (and a pop-up window is kept on
   // screen), then shrinks back when it is closed.
-  state.expand = function (on) {
-    curH = on ? 320 : H;
+  state.expand = function (on, h) {
+    curH = on ? (h || 320) : H;
     resizeTo(W, curH);
     emitHold(on);
     setTimeout(toCorner, 200);
@@ -941,6 +1069,7 @@ const MINI_SCRIPT: &str = r##"(function () {
     };
   }
   function toCorner() {
+    if (!state.on) return;
     var t = api();
     var xy = cornerXY(curH);
     if (!t || !xy) return;
@@ -1094,8 +1223,26 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   var RealAC = window.AudioContext || window.webkitAudioContext;
   var infos = [];
   var masters = [];
-  window.__rdioSetMuted = function (on) {
-    masters.forEach(function (m) { try { m.gain.value = on ? 0 : 1; } catch (e) {} });
+  // Volume (0..1, kept between runs) is applied on the same master gain as
+  // mute, squared so the slider feels even to the ear.
+  var VKEY = 'rdio-sherlock-volume';
+  var volume = 1;
+  try {
+    var vs = parseFloat(localStorage.getItem(VKEY));
+    if (isFinite(vs)) volume = Math.min(1, Math.max(0, vs));
+  } catch (e) {}
+  function gainNow() { return window.__rdioMuted ? 0 : volume * volume; }
+  function applyGain() {
+    masters.forEach(function (m) { try { m.gain.value = gainNow(); } catch (e) {} });
+  }
+  window.__rdioSetMuted = function () { applyGain(); };
+  window.__rdioGetVolume = function () { return volume; };
+  window.__rdioSetVolume = function (v, save) {
+    v = Number(v);
+    if (!isFinite(v)) return;
+    volume = Math.min(1, Math.max(0, v));
+    applyGain();
+    if (save) { try { localStorage.setItem(VKEY, String(volume)); } catch (e) {} }
   };
   function safe(p) { if (p && p.catch) p.catch(function () {}); }
   // The chosen outputs: a list of device ids, where '' is the system default.
@@ -1473,7 +1620,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       try {
         real = c.destination;
         master = c.createGain();
-        master.gain.value = window.__rdioMuted ? 0 : 1;
+        master.gain.value = gainNow();
         master.connect(real);
         Object.defineProperty(c, 'destination', { value: master, configurable: true });
         masters.push(master);
@@ -2138,6 +2285,176 @@ const INIT_SCRIPT: &str = r##"(function () {
   window.addEventListener('blur', closeCtxMenu);
 })();"##;
 
+/// One menu action, shared by the tray menu and the mini player's own menu.
+fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    match id {
+                "show" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+                "minimize" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.minimize();
+                    }
+                }
+                "server" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                        // Back to the bundled setup page, straight to
+                        // the form (#edit skips the auto-connect) —
+                        // Windows serves app pages at
+                        // http://tauri.localhost/.
+                        let _ = window.eval(
+                            "if(window.__rdioMini&&window.__rdioMini.on){window.__rdioMini.exit();}window.location.href='http://tauri.localhost/index.html#edit';",
+                        );
+                    }
+                }
+                "mute" => {
+                    let muted = !MUTED.load(Ordering::SeqCst);
+                    MUTED.store(muted, Ordering::SeqCst);
+                    sync_mute(app);
+                    let _ = refresh_tray_menu(app);
+                }
+                "snooze_off" => {
+                    if let Ok(mut g) = SNOOZE_UNTIL.lock() {
+                        *g = None;
+                    }
+                    sync_mute(app);
+                    let _ = refresh_tray_menu(app);
+                }
+                id if id.starts_with("snooze_") => {
+                    let mins: u64 = id[7..].parse().unwrap_or(15);
+                    if let Ok(mut g) = SNOOZE_UNTIL.lock() {
+                        *g = Some(Instant::now() + std::time::Duration::from_secs(mins * 60));
+                    }
+                    sync_mute(app);
+                    let _ = refresh_tray_menu(app);
+                }
+                "quiet_off" => {
+                    set_quiet_text(app, "off");
+                    sync_mute(app);
+                    let _ = refresh_tray_menu(app);
+                }
+                "quiet_custom" => {
+                    // Opening the file must not switch quiet hours on:
+                    // when they are off, it opens with instructions and
+                    // "off", and they start only once times are typed in.
+                    if let Some(path) = flag_path(app, "quiet_hours.txt") {
+                        if quiet_text(app) == "off" {
+                            if let Some(dir) = path.parent() {
+                                let _ = std::fs::create_dir_all(dir);
+                            }
+                            let _ = std::fs::write(&path, QUIET_TEMPLATE);
+                        }
+                        let _ = Command::new("notepad").arg(path).spawn();
+                    }
+                    let _ = refresh_tray_menu(app);
+                }
+                id if id.starts_with("quiet:") => {
+                    set_quiet_text(app, &id[6..]);
+                    sync_mute(app);
+                    let _ = refresh_tray_menu(app);
+                }
+                id if id.starts_with("opa:") => {
+                    let v: u32 = id[4..].parse().unwrap_or(100);
+                    MINI_OPACITY.store(v, Ordering::SeqCst);
+                    save_u32(app, "mini_opacity.txt", v);
+                    push_state(app);
+                    let _ = refresh_tray_menu(app);
+                }
+                id if id.starts_with("corner:") => {
+                    let v: u32 = id[7..].parse().unwrap_or(0);
+                    MINI_CORNER.store(v, Ordering::SeqCst);
+                    save_u32(app, "mini_corner.txt", v);
+                    push_state(app);
+                    let _ = refresh_tray_menu(app);
+                }
+                "start_mini" => {
+                    let on = !START_MINI.load(Ordering::SeqCst);
+                    START_MINI.store(on, Ordering::SeqCst);
+                    save_flag(app, "start_mini.txt", on);
+                    let _ = refresh_tray_menu(app);
+                }
+                "popup" => {
+                    let on = !POPUP.load(Ordering::SeqCst);
+                    POPUP.store(on, Ordering::SeqCst);
+                    save_flag(app, "popup.txt", on);
+                    push_state(app);
+                    if !on {
+                        // turning pop-up mode off brings a hidden mini player back
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                        }
+                    }
+                    let _ = refresh_tray_menu(app);
+                }
+                "auto_live" => {
+                    let on = !AUTO_LIVE.load(Ordering::SeqCst);
+                    AUTO_LIVE.store(on, Ordering::SeqCst);
+                    save_flag(app, "auto_live.txt", on);
+                    push_state(app);
+                    let _ = refresh_tray_menu(app);
+                }
+                "audio" => {
+                    hold_popup(30);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                        let _ = window.eval(
+                            "if(window.__rdioPickAudio){window.__rdioPickAudio();}",
+                        );
+                    }
+                }
+                "mini" => {
+                    hold_popup(20);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                        let _ = window.eval("if(window.__rdioMini){window.__rdioMini.toggle();}");
+                    }
+                }
+                "start_hidden" => {
+                    let on = !START_HIDDEN.load(Ordering::SeqCst);
+                    START_HIDDEN.store(on, Ordering::SeqCst);
+                    save_flag(app, "start_hidden.txt", on);
+                    let _ = refresh_tray_menu(app);
+                }
+                "keep_awake" => {
+                    let on = !KEEP_AWAKE.load(Ordering::SeqCst);
+                    KEEP_AWAKE.store(on, Ordering::SeqCst);
+                    save_keep_awake(app, on);
+                    let _ = refresh_tray_menu(app);
+                }
+                "autostart" => {
+                    set_autostart(!autostart_enabled());
+                    let _ = refresh_tray_menu(app);
+                }
+                "update_action" => {
+                    let h = app.clone();
+                    std::thread::spawn(move || {
+                        let st = UPDATE_STATE.load(Ordering::SeqCst);
+                        let have = UPDATE_LATEST.lock().ok().map(|g| g.is_some()).unwrap_or(false);
+                        if st == 3 || (st == 6 && have) {
+                            install_update(&h);
+                        } else {
+                            check_for_updates(&h);
+                        }
+                    });
+                }
+                "auto_update" => {
+                    let on = !AUTO_UPDATE.load(Ordering::SeqCst);
+                    AUTO_UPDATE.store(on, Ordering::SeqCst);
+                    save_flag(app, "auto_update.txt", on);
+                    let _ = refresh_tray_menu(app);
+                }
+                "quit" => app.exit(0),
+                _ => {}
+    }
+}
+
 fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let muted = MUTED.load(Ordering::SeqCst);
     let sep = |a: &AppHandle<R>| PredefinedMenuItem::separator(a);
@@ -2794,172 +3111,7 @@ fn main() {
             let mut builder = TrayIconBuilder::with_id("tray")
                 .tooltip("Rdio Sherlock")
                 .show_menu_on_left_click(false)
-                .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
-                    "minimize" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.minimize();
-                        }
-                    }
-                    "server" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                            // Back to the bundled setup page, straight to
-                            // the form (#edit skips the auto-connect) —
-                            // Windows serves app pages at
-                            // http://tauri.localhost/.
-                            let _ = window.eval(
-                                "if(window.__rdioMini&&window.__rdioMini.on){window.__rdioMini.exit();}window.location.href='http://tauri.localhost/index.html#edit';",
-                            );
-                        }
-                    }
-                    "mute" => {
-                        let muted = !MUTED.load(Ordering::SeqCst);
-                        MUTED.store(muted, Ordering::SeqCst);
-                        sync_mute(app);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "snooze_off" => {
-                        if let Ok(mut g) = SNOOZE_UNTIL.lock() {
-                            *g = None;
-                        }
-                        sync_mute(app);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    id if id.starts_with("snooze_") => {
-                        let mins: u64 = id[7..].parse().unwrap_or(15);
-                        if let Ok(mut g) = SNOOZE_UNTIL.lock() {
-                            *g = Some(Instant::now() + std::time::Duration::from_secs(mins * 60));
-                        }
-                        sync_mute(app);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "quiet_off" => {
-                        set_quiet_text(app, "off");
-                        sync_mute(app);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "quiet_custom" => {
-                        // Opening the file must not switch quiet hours on:
-                        // when they are off, it opens with instructions and
-                        // "off", and they start only once times are typed in.
-                        if let Some(path) = flag_path(app, "quiet_hours.txt") {
-                            if quiet_text(app) == "off" {
-                                if let Some(dir) = path.parent() {
-                                    let _ = std::fs::create_dir_all(dir);
-                                }
-                                let _ = std::fs::write(&path, QUIET_TEMPLATE);
-                            }
-                            let _ = Command::new("notepad").arg(path).spawn();
-                        }
-                        let _ = refresh_tray_menu(app);
-                    }
-                    id if id.starts_with("quiet:") => {
-                        set_quiet_text(app, &id[6..]);
-                        sync_mute(app);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    id if id.starts_with("opa:") => {
-                        let v: u32 = id[4..].parse().unwrap_or(100);
-                        MINI_OPACITY.store(v, Ordering::SeqCst);
-                        save_u32(app, "mini_opacity.txt", v);
-                        push_state(app);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    id if id.starts_with("corner:") => {
-                        let v: u32 = id[7..].parse().unwrap_or(0);
-                        MINI_CORNER.store(v, Ordering::SeqCst);
-                        save_u32(app, "mini_corner.txt", v);
-                        push_state(app);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "start_mini" => {
-                        let on = !START_MINI.load(Ordering::SeqCst);
-                        START_MINI.store(on, Ordering::SeqCst);
-                        save_flag(app, "start_mini.txt", on);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "popup" => {
-                        let on = !POPUP.load(Ordering::SeqCst);
-                        POPUP.store(on, Ordering::SeqCst);
-                        save_flag(app, "popup.txt", on);
-                        push_state(app);
-                        if !on {
-                            // turning pop-up mode off brings a hidden mini player back
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                            }
-                        }
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "auto_live" => {
-                        let on = !AUTO_LIVE.load(Ordering::SeqCst);
-                        AUTO_LIVE.store(on, Ordering::SeqCst);
-                        save_flag(app, "auto_live.txt", on);
-                        push_state(app);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "audio" => {
-                        hold_popup(30);
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                            let _ = window.eval(
-                                "if(window.__rdioPickAudio){window.__rdioPickAudio();}",
-                            );
-                        }
-                    }
-                    "mini" => {
-                        hold_popup(20);
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                            let _ = window.eval("if(window.__rdioMini){window.__rdioMini.toggle();}");
-                        }
-                    }
-                    "start_hidden" => {
-                        let on = !START_HIDDEN.load(Ordering::SeqCst);
-                        START_HIDDEN.store(on, Ordering::SeqCst);
-                        save_flag(app, "start_hidden.txt", on);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "keep_awake" => {
-                        let on = !KEEP_AWAKE.load(Ordering::SeqCst);
-                        KEEP_AWAKE.store(on, Ordering::SeqCst);
-                        save_keep_awake(app, on);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "autostart" => {
-                        set_autostart(!autostart_enabled());
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "update_action" => {
-                        let h = app.clone();
-                        std::thread::spawn(move || {
-                            let st = UPDATE_STATE.load(Ordering::SeqCst);
-                            let have = UPDATE_LATEST.lock().ok().map(|g| g.is_some()).unwrap_or(false);
-                            if st == 3 || (st == 6 && have) {
-                                install_update(&h);
-                            } else {
-                                check_for_updates(&h);
-                            }
-                        });
-                    }
-                    "auto_update" => {
-                        let on = !AUTO_UPDATE.load(Ordering::SeqCst);
-                        AUTO_UPDATE.store(on, Ordering::SeqCst);
-                        save_flag(app, "auto_update.txt", on);
-                        let _ = refresh_tray_menu(app);
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
+                .on_menu_event(move |app, event| handle_menu(app, event.id.as_ref()))
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -3020,6 +3172,15 @@ fn main() {
                         hold_popup(600);
                     } else {
                         hold_popup(5);
+                    }
+                });
+                // the mini player's menu asks for a (whitelisted) tray action
+                let h4 = app.handle().clone();
+                app.listen("rdio-mini-action", move |ev| {
+                    let id = ev.payload().trim().trim_matches('"').to_string();
+                    if mini_action_allowed(&id) {
+                        handle_menu(&h4, &id);
+                        push_state(&h4);
                     }
                 });
                 app.listen("rdio-mini-opacity", move |ev| {
