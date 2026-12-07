@@ -1293,12 +1293,20 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       navigator.mediaDevices.enumerateDevices().then(function (all) {
         var def = null, found = '';
         all.forEach(function (x) { if (x.kind === 'audiooutput' && x.deviceId === 'default') def = x; });
-        if (def && def.label) {
-          var name = def.label.replace(/^default\s*-\s*/i, '');
-          all.forEach(function (x) {
-            if (x.kind !== 'audiooutput' || x.deviceId === 'default' || x.deviceId === 'communications') return;
+        if (def) {
+          var named = all.filter(function (x) {
+            return x.kind === 'audiooutput' && x.deviceId !== 'default' && x.deviceId !== 'communications';
+          });
+          var name = (def.label || '').replace(/^default\s*-\s*/i, '');
+          // first by name ("Default - Speakers" is the device called "Speakers")
+          if (name) named.forEach(function (x) {
             if (x.label === name && (!def.groupId || !x.groupId || x.groupId === def.groupId)) found = x.deviceId;
           });
+          // otherwise by hardware: the one named device in the default's group
+          if (!found && def.groupId) {
+            var same = named.filter(function (x) { return x.groupId === def.groupId; });
+            if (same.length === 1) found = same[0].deviceId;
+          }
         }
         if (found !== realDefId) { realDefId = found; applyAll(); }
       }, function () {});
