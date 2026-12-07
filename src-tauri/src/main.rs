@@ -978,6 +978,8 @@ const MINI_SCRIPT: &str = r##"(function () {
     closeQuick();
     if (!overlay) return;
     qm = document.createElement('div');
+    qm.id = 'rdio-mini-menu';
+    qm.title = '';   // an empty title stops the card's "recent calls" tooltip showing here
     qm.style.cssText = 'position:absolute;inset:0;box-sizing:border-box;padding:8px;display:flex;flex-direction:column;background:#0d1119;user-select:none;-webkit-user-select:none;font-family:-apple-system,"Segoe UI",Roboto,sans-serif;';
     var top = document.createElement('div');
     top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:2px 6px 6px;font-size:11px;color:#8e9bb0;';
@@ -1016,6 +1018,8 @@ const MINI_SCRIPT: &str = r##"(function () {
     resizeTo(W, curH);
     emitHold(on);
     setTimeout(toCorner, 200);
+    // a resize sent while the window is being dragged can be dropped; say it again
+    if (!on) setTimeout(function () { if (state.on && curH === H) resizeTo(W, H); }, 400);
   };
   // Where the mini card goes for the chosen corner (null = leave in place).
   function cornerXY(h) {
@@ -1921,6 +1925,8 @@ const INIT_SCRIPT: &str = r##"(function () {
   // controls are excluded entirely and keep their normal behavior.
   var INTERACTIVE_SEL = 'button, input, select, textarea, a, label, audio, video, [contenteditable], [role="button"], [role="slider"], [role="listbox"], [role="option"]';
   function isInteractiveTarget(t) {
+    // the mini player's own menu never drags the window
+    if (t && t.closest && t.closest('#rdio-mini-menu')) return true;
     return !!(t && t.closest && t.closest(INTERACTIVE_SEL));
   }
   function inStrip(t) {
