@@ -1281,6 +1281,41 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     try { o.ch.port2.close(); } catch (e) {}
     try { o.ctx.close(); } catch (e) {}
   }
+  // The system default and a device ticked by name can be the very same
+  // speaker (for example a Bluetooth speaker that is also the Windows
+  // default). Playing to both would send it the audio twice, the second copy
+  // slightly late, which sounds like an echo. So work out which named device
+  // the default points at, and never play to both.
+  var realDefId = '';
+  function refreshGroups() {
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+      navigator.mediaDevices.enumerateDevices().then(function (all) {
+        var def = null, found = '';
+        all.forEach(function (x) { if (x.kind === 'audiooutput' && x.deviceId === 'default') def = x; });
+        if (def && def.label) {
+          var name = def.label.replace(/^default\s*-\s*/i, '');
+          all.forEach(function (x) {
+            if (x.kind !== 'audiooutput' || x.deviceId === 'default' || x.deviceId === 'communications') return;
+            if (x.label === name && (!def.groupId || !x.groupId || x.groupId === def.groupId)) found = x.deviceId;
+          });
+        }
+        if (found !== realDefId) { realDefId = found; applyAll(); }
+      }, function () {});
+    } catch (e) {}
+  }
+  function effective(ids) {
+    var seen = {}, out = [];
+    ids.forEach(function (id) {
+      var key = (id === '' || (realDefId && id === realDefId)) ? '\u0000default' : id;
+      if (seen[key]) return;
+      seen[key] = true;
+      out.push(id);
+    });
+    return out;
+  }
+  refreshGroups();
+  try { navigator.mediaDevices.addEventListener('devicechange', refreshGroups); } catch (e) {}
   function dropOut(info, id) {
     var o = info.outs[id];
     if (!o) return;
@@ -1290,7 +1325,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     if (!Object.keys(info.outs).length) stopTap(info);
   }
   function applyCtx(info) {
-    var ids = saved();
+    var ids = effective(saved());
     var c = info.ctx;
     try { if (c.setSinkId) safe(c.setSinkId(ids[0])); } catch (e) {}
     if (!info.master || !info.real || !RealAC || typeof MessageChannel === 'undefined') return;
@@ -1326,7 +1361,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     });
   }, 3000);
   function applyEl(el) {
-    var id = saved()[0];
+    var id = effective(saved())[0];
     try { if (el.setSinkId) safe(el.setSinkId(id)); } catch (e) {}
   }
   function wrap(name) {
@@ -1369,12 +1404,14 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     if (!ids.length) ids = [''];
     store(ids);
     applyAll();
+    refreshGroups();
     return ids;
   }
   window.__rdioToggleAudio = toggle;
   // For the right-click menu: the outputs that can be chosen, with which are
   // on. 'named' is false until the page has been allowed to see device names.
   window.__rdioAudioDevices = function (cb) {
+    refreshGroups();
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) { cb([], false); return; }
       navigator.mediaDevices.enumerateDevices().then(function (all) {
