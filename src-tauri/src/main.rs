@@ -2381,6 +2381,26 @@ const INIT_SCRIPT: &str = r##"(function () {
   window.addEventListener('blur', closeCtxMenu);
 })();"##;
 
+/// Shows the window above every other app. Windows often refuses to give the
+/// keyboard focus to a background app, so the window is also made topmost for
+/// a moment (and put back afterwards unless "Always on top" was already on).
+fn bring_to_front<R: Runtime>(w: &tauri::WebviewWindow<R>) {
+    let _ = w.show();
+    let _ = w.unminimize();
+    let was_top = w.is_always_on_top().unwrap_or(false);
+    if !was_top {
+        let _ = w.set_always_on_top(true);
+    }
+    let _ = w.set_focus();
+    if !was_top {
+        let w2 = w.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let _ = w2.set_always_on_top(false);
+        });
+    }
+}
+
 /// One menu action, shared by the tray menu and the mini player's own menu.
 fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     match id {
@@ -2497,8 +2517,7 @@ fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
                 "audio" => {
                     hold_popup(30);
                     if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
+                        bring_to_front(&window);
                         let _ = window.eval(
                             "if(window.__rdioPickAudio){window.__rdioPickAudio();}",
                         );
