@@ -844,7 +844,7 @@ const MINI_SCRIPT: &str = r##"(function () {
     col.appendChild(mainEl); col.appendChild(subEl);
     // small volume slider (the icon mutes / unmutes)
     var volRow = document.createElement('div');
-    volRow.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:6px;';
+    volRow.style.cssText = 'position:absolute;left:46px;right:64px;bottom:9px;display:flex;align-items:center;gap:8px;opacity:0;pointer-events:none;transition:opacity .15s;';
     volIcon = document.createElement('button');
     volIcon.type = 'button';
     volIcon.style.cssText = 'flex:none;width:22px;height:20px;padding:0;border:0;background:transparent;color:#aeb9cb;font-size:14px;line-height:1;cursor:pointer;';
@@ -867,7 +867,10 @@ const MINI_SCRIPT: &str = r##"(function () {
       volRow.addEventListener(n, function (e) { if (n === 'contextmenu') return; e.stopPropagation(); });
     });
     volRow.appendChild(volIcon); volRow.appendChild(volEl);
-    col.appendChild(volRow);
+    overlay.appendChild(volRow);
+    // shown only while the pointer is over the card, so it stays compact
+    overlay.addEventListener('mouseenter', function () { volRow.style.opacity = '1'; volRow.style.pointerEvents = 'auto'; });
+    overlay.addEventListener('mouseleave', function () { volRow.style.opacity = '0'; volRow.style.pointerEvents = 'none'; });
     syncVol();
     var exp = document.createElement('button');
     exp.type = 'button';
