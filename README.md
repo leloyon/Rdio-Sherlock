@@ -14,7 +14,7 @@ And yes, before anyone complains - this app was coded primarily by AI, but has b
 <table align="center">
   <tr>
     <td align="center" width="50%">
-      <img src="https://github.com/user-attachments/assets/704a3190-fefa-433a-b23b-1b80d810a270" alt="Rdio Sherlock main window" width="100%">
+      <img src="https://github.com/user-attachments/assets/f273318c-9f3b-4a08-b432-4fc825757b3c" alt="Rdio Sherlock main window" width="100%">
       <br><sub><b>Main window</b><br>The scanner, in its own app window</sub>
     </td>
     <td align="center" width="50%">
