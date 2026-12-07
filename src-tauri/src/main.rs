@@ -706,7 +706,7 @@ const MINI_SCRIPT: &str = r##"(function () {
     try { window.__TAURI__.event.emit('rdio-mini-state', on); } catch (e) {}
   }
   emitMini(false);
-  var overlay = null, mainEl = null, subEl = null, dot = null, timer = null, volEl = null, volIcon = null;
+  var overlay = null, mainEl = null, subEl = null, dot = null, timer = null;
   var lastCall = '';
   var recent = [];
   var curName = '';
@@ -800,18 +800,6 @@ const MINI_SCRIPT: &str = r##"(function () {
       overlay.style.boxShadow = 'inset 4px 0 0 transparent';
     }
   }
-  function syncVolIcon() {
-    if (!volIcon || !volEl) return;
-    var v = volEl.value / 100;
-    volIcon.textContent = (window.__rdioMuted || v === 0) ? '\uD83D\uDD07' : (v < 0.4 ? '\uD83D\uDD08' : (v < 0.75 ? '\uD83D\uDD09' : '\uD83D\uDD0A'));
-    volIcon.title = window.__rdioMuted ? 'Muted (click to unmute)' : 'Mute';
-    volEl.style.opacity = window.__rdioMuted ? '0.45' : '1';
-  }
-  function syncVol() {
-    if (!volEl) return;
-    if (window.__rdioGetVolume && document.activeElement !== volEl) volEl.value = String(Math.round(window.__rdioGetVolume() * 100));
-    syncVolIcon();
-  }
   function build() {
     overlay = document.createElement('div');
     overlay.id = 'rdio-mini';
@@ -842,36 +830,6 @@ const MINI_SCRIPT: &str = r##"(function () {
     subEl.style.cssText = 'margin-top:3px;font-size:12px;color:#8e9bb0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
     [col, mainEl, subEl].forEach(function (el) { el.setAttribute('data-tauri-drag-region', ''); });
     col.appendChild(mainEl); col.appendChild(subEl);
-    // small volume slider (the icon mutes / unmutes)
-    var volRow = document.createElement('div');
-    volRow.style.cssText = 'position:absolute;left:46px;right:64px;bottom:9px;display:flex;align-items:center;gap:8px;opacity:0;pointer-events:none;transition:opacity .15s;';
-    volIcon = document.createElement('button');
-    volIcon.type = 'button';
-    volIcon.style.cssText = 'flex:none;width:22px;height:20px;padding:0;border:0;background:transparent;color:#aeb9cb;font-size:14px;line-height:1;cursor:pointer;';
-    volIcon.addEventListener('click', function (e) {
-      e.stopPropagation();
-      act((prefs().snoozeLeft || 0) > 0 ? 'snooze_off' : 'mute');
-    });
-    volEl = document.createElement('input');
-    volEl.type = 'range'; volEl.min = '0'; volEl.max = '100'; volEl.step = '1';
-    volEl.title = 'Volume';
-    volEl.style.cssText = 'flex:1;max-width:170px;height:14px;margin:0;accent-color:#6aa8ff;cursor:pointer;';
-    volEl.addEventListener('input', function () {
-      if (window.__rdioSetVolume) window.__rdioSetVolume(volEl.value / 100, false);
-      syncVolIcon();
-    });
-    volEl.addEventListener('change', function () {
-      if (window.__rdioSetVolume) window.__rdioSetVolume(volEl.value / 100, true);
-    });
-    ['mousedown', 'click', 'dblclick', 'contextmenu'].forEach(function (n) {
-      volRow.addEventListener(n, function (e) { if (n === 'contextmenu') return; e.stopPropagation(); });
-    });
-    volRow.appendChild(volIcon); volRow.appendChild(volEl);
-    overlay.appendChild(volRow);
-    // shown only while the pointer is over the card, so it stays compact
-    overlay.addEventListener('mouseenter', function () { volRow.style.opacity = '1'; volRow.style.pointerEvents = 'auto'; });
-    overlay.addEventListener('mouseleave', function () { volRow.style.opacity = '0'; volRow.style.pointerEvents = 'none'; });
-    syncVol();
     var exp = document.createElement('button');
     exp.type = 'button';
     exp.textContent = '⤢';
@@ -883,7 +841,7 @@ const MINI_SCRIPT: &str = r##"(function () {
     overlay.appendChild(dot); overlay.appendChild(col); overlay.appendChild(exp);
     (document.body || document.documentElement).appendChild(overlay);
     update();
-    timer = setInterval(function () { update(); syncVol(); }, 700);
+    timer = setInterval(update, 700);
   }
   function resizeTo(w, h) {
     var t = api();
@@ -1033,7 +991,7 @@ const MINI_SCRIPT: &str = r##"(function () {
     state.expand(true, 400);
     renderMenu();
   }
-  window.__rdioPrefsChanged = function () { renderMenu(); syncVol(); };
+  window.__rdioPrefsChanged = function () { renderMenu(); };
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeQuick(); });
   // clicking outside the window (another app, the desktop) also closes it
   window.addEventListener('blur', closeQuick);
@@ -1226,27 +1184,13 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   var RealAC = window.AudioContext || window.webkitAudioContext;
   var infos = [];
   var masters = [];
-  // Volume (0..1, kept between runs) is applied on the same master gain as
-  // mute, squared so the slider feels even to the ear.
-  var VKEY = 'rdio-sherlock-volume';
-  var volume = 1;
-  try {
-    var vs = parseFloat(localStorage.getItem(VKEY));
-    if (isFinite(vs)) volume = Math.min(1, Math.max(0, vs));
-  } catch (e) {}
-  function gainNow() { return window.__rdioMuted ? 0 : volume * volume; }
+  // The master gain is only for mute. Each output has its own level (see
+  // levels below), so one speaker can be quieter than another.
+  function gainNow() { return window.__rdioMuted ? 0 : 1; }
   function applyGain() {
     masters.forEach(function (m) { try { m.gain.value = gainNow(); } catch (e) {} });
   }
   window.__rdioSetMuted = function () { applyGain(); };
-  window.__rdioGetVolume = function () { return volume; };
-  window.__rdioSetVolume = function (v, save) {
-    v = Number(v);
-    if (!isFinite(v)) return;
-    volume = Math.min(1, Math.max(0, v));
-    applyGain();
-    if (save) { try { localStorage.setItem(VKEY, String(volume)); } catch (e) {} }
-  };
   function safe(p) { if (p && p.catch) p.catch(function () {}); }
   // The chosen outputs: a list of device ids, where '' is the system default.
   // Never empty (nothing chosen means the system default). The old
@@ -1272,6 +1216,45 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     var ids = saved().filter(function (id) { return id === '' || !known || known[id]; });
     return ids.length ? ids : [''];
   }
+  // Per-output levels (0..1) keyed by device id; '' is the system default.
+  // A device that is the same speaker as the default shares its level.
+  var LKEY = 'rdio-sherlock-audio-levels';
+  var levels = {};
+  try {
+    var lr = JSON.parse(localStorage.getItem(LKEY) || '{}');
+    if (lr && typeof lr === 'object') Object.keys(lr).forEach(function (k) {
+      var n = Number(lr[k]);
+      if (isFinite(n)) levels[k] = Math.min(1, Math.max(0, n));
+    });
+  } catch (e) {}
+  function canon(id) { return (id === '' || (realDefId && id === realDefId)) ? '' : id; }
+  function lvl(id) {
+    var v = levels[canon(id)];
+    return v === undefined ? 1 : v;
+  }
+  // squared so the slider feels even to the ear
+  function lgain(id) { var v = lvl(id); return v * v; }
+  function applyLevels() {
+    var ids = effective(chosen());
+    infos.forEach(function (info) {
+      try { if (info.pgain) info.pgain.gain.value = lgain(ids[0]); } catch (e) {}
+      Object.keys(info.outs).forEach(function (id) {
+        var o = info.outs[id];
+        try { if (o.g) o.g.gain.value = lgain(id); } catch (e) {}
+      });
+    });
+    document.querySelectorAll('audio,video').forEach(function (el) {
+      try { el.volume = lgain(ids[0]); } catch (e) {}
+    });
+  }
+  window.__rdioSetLevel = function (id, v, save) {
+    v = Number(v);
+    if (!isFinite(v)) return;
+    levels[canon(id)] = Math.min(1, Math.max(0, v));
+    applyLevels();
+    if (save) { try { localStorage.setItem(LKEY, JSON.stringify(levels)); } catch (e) {} }
+  };
+  window.__rdioGetLevel = lvl;
   function store(ids) {
     try {
       localStorage.removeItem(OLD_KEY);
@@ -1491,7 +1474,10 @@ const AUDIO_SCRIPT: &str = r##"(function () {
             numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
             processorOptions: { srcRate: o.srcRate }
           });
-          node.connect(ec.destination);
+          o.g = ec.createGain();
+          o.g.gain.value = lgain(o.devId);
+          o.g.connect(ec.destination);
+          node.connect(o.g);
           node.port.postMessage({ port: o.ch.port2 }, [o.ch.port2]);
           o.node = node;
           return;
@@ -1503,7 +1489,10 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         sp.onaudioprocess = function (ev) {
           f.pull(ev.outputBuffer.getChannelData(0), ev.outputBuffer.getChannelData(1), ec.sampleRate);
         };
-        sp.connect(ec.destination);
+        o.g = ec.createGain();
+        o.g.gain.value = lgain(o.devId);
+        o.g.connect(ec.destination);
+        sp.connect(o.g);
         o.ch.port2.onmessage = function (m) { f.push(m.data.l, m.data.r); };
         o.node = sp;
       } catch (e) {}
@@ -1575,6 +1564,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     var ids = effective(chosen());
     var c = info.ctx;
     try { if (c.setSinkId) safe(c.setSinkId(ids[0])); } catch (e) {}
+    try { if (info.pgain) info.pgain.gain.value = lgain(ids[0]); } catch (e) {}
     if (!info.master || !info.real || !RealAC || typeof MessageChannel === 'undefined') return;
     var want = ids.slice(1);
     Object.keys(info.outs).forEach(function (id) {
@@ -1584,7 +1574,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       if (info.outs[id]) return;
       try {
         var ec = new RealAC({ latencyHint: 'interactive' });
-        var o = { id: 'o' + (++uid), ctx: ec, ch: new MessageChannel(), srcRate: c.sampleRate, node: null, dead: false };
+        var o = { id: 'o' + (++uid), ctx: ec, ch: new MessageChannel(), srcRate: c.sampleRate, node: null, g: null, devId: id, dead: false };
         info.outs[id] = o;
         startOut(o);
         if (info.tap) info.tap.add(o); else ensureTap(info);
@@ -1610,6 +1600,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   function applyEl(el) {
     var id = effective(chosen())[0];
     try { if (el.setSinkId) safe(el.setSinkId(id)); } catch (e) {}
+    try { el.volume = lgain(id); } catch (e) {}
   }
   function wrap(name) {
     var Orig = window[name];
@@ -1618,17 +1609,21 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       var c = new Orig(opts);
       var master = null;
       var real = null;
+      var info0pg = null;
       // Route everything through one master gain so the app can mute the
       // scanner's audio (tray Mute, Snooze, Quiet hours) reliably.
       try {
         real = c.destination;
         master = c.createGain();
         master.gain.value = gainNow();
-        master.connect(real);
+        info0pg = c.createGain();
+        info0pg.gain.value = 1;
+        master.connect(info0pg);
+        info0pg.connect(real);
         Object.defineProperty(c, 'destination', { value: master, configurable: true });
         masters.push(master);
       } catch (e) { master = null; }
-      var info = { ctx: c, master: master, real: real, tap: null, tapPending: false, outs: {} };
+      var info = { ctx: c, master: master, real: real, pgain: info0pg, tap: null, tapPending: false, outs: {} };
       infos.push(info);
       applyCtx(info);
       return c;
@@ -1640,6 +1635,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   if (window.webkitAudioContext && window.webkitAudioContext !== window.AudioContext) wrap('webkitAudioContext');
   function applyAll() {
     infos.forEach(applyCtx);
+    applyLevels();
     document.querySelectorAll('audio,video').forEach(applyEl);
   }
   // Ticks or unticks one output. Unticking the last one falls back to the
@@ -1720,10 +1716,23 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     var n = 0;
     function addOut(id, label) {
       n++;
-      panel.appendChild(row('Output ' + n + ' · ' + label, cur.indexOf(id) !== -1, function () {
+      var on = cur.indexOf(id) !== -1;
+      var r = row('Output ' + n + ' · ' + label, on, function () {
         toggle(id);
         show(devices, msg);
-      }));
+      });
+      if (on) {
+        var sl = document.createElement('input');
+        sl.type = 'range'; sl.min = '0'; sl.max = '100'; sl.step = '1';
+        sl.value = String(Math.round(lvl(id) * 100));
+        sl.title = 'Volume for this output';
+        sl.style.cssText = 'display:block;width:100%;box-sizing:border-box;height:14px;margin:6px 0 0;accent-color:#6aa8ff;cursor:pointer;';
+        ['click', 'mousedown'].forEach(function (ev) { sl.addEventListener(ev, function (e) { e.stopPropagation(); }); });
+        sl.addEventListener('input', function () { window.__rdioSetLevel(id, sl.value / 100, false); });
+        sl.addEventListener('change', function () { window.__rdioSetLevel(id, sl.value / 100, true); });
+        r.appendChild(sl);
+      }
+      panel.appendChild(r);
     }
     addOut('', 'System default');
     var named = false;
