@@ -1037,6 +1037,17 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       return b.length ? b : [''];
     } catch (e) { return ['']; }
   }
+  // The ids of the output devices that exist right now (null until the first
+  // look, and when the list cannot be read).
+  var known = null;
+  // What is really selected: the saved outputs minus any that no longer exist
+  // (an old setting, or a device that is unplugged), and the system default
+  // when nothing valid is left. The menus show this, so what you see ticked is
+  // what is playing.
+  function chosen() {
+    var ids = saved().filter(function (id) { return id === '' || !known || known[id]; });
+    return ids.length ? ids : [''];
+  }
   function store(ids) {
     try {
       localStorage.removeItem(OLD_KEY);
@@ -1292,11 +1303,11 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
       navigator.mediaDevices.enumerateDevices().then(function (all) {
         var def = null, found = '';
+        var named = all.filter(function (x) {
+          return x.kind === 'audiooutput' && x.deviceId !== 'default' && x.deviceId !== 'communications';
+        });
         all.forEach(function (x) { if (x.kind === 'audiooutput' && x.deviceId === 'default') def = x; });
         if (def) {
-          var named = all.filter(function (x) {
-            return x.kind === 'audiooutput' && x.deviceId !== 'default' && x.deviceId !== 'communications';
-          });
           var name = (def.label || '').replace(/^default\s*-\s*/i, '');
           // first by name ("Default - Speakers" is the device called "Speakers")
           if (name) named.forEach(function (x) {
@@ -1308,7 +1319,11 @@ const AUDIO_SCRIPT: &str = r##"(function () {
             if (same.length === 1) found = same[0].deviceId;
           }
         }
-        if (found !== realDefId) { realDefId = found; applyAll(); }
+        var k = null;
+        if (named.length) { k = {}; named.forEach(function (x) { k[x.deviceId] = true; }); }
+        var changed = found !== realDefId || JSON.stringify(k) !== JSON.stringify(known);
+        realDefId = found; known = k;
+        if (changed) applyAll();
       }, function () {});
     } catch (e) {}
   }
@@ -1333,7 +1348,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     if (!Object.keys(info.outs).length) stopTap(info);
   }
   function applyCtx(info) {
-    var ids = effective(saved());
+    var ids = effective(chosen());
     var c = info.ctx;
     try { if (c.setSinkId) safe(c.setSinkId(ids[0])); } catch (e) {}
     if (!info.master || !info.real || !RealAC || typeof MessageChannel === 'undefined') return;
@@ -1369,7 +1384,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     });
   }, 3000);
   function applyEl(el) {
-    var id = effective(saved())[0];
+    var id = effective(chosen())[0];
     try { if (el.setSinkId) safe(el.setSinkId(id)); } catch (e) {}
   }
   function wrap(name) {
@@ -1406,7 +1421,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   // Ticks or unticks one output. Unticking the last one falls back to the
   // system default. Returns the new list of chosen ids.
   function toggle(id) {
-    var ids = saved();
+    var ids = chosen();
     var i = ids.indexOf(id);
     if (i === -1) ids.push(id); else ids.splice(i, 1);
     if (!ids.length) ids = [''];
@@ -1423,7 +1438,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) { cb([], false); return; }
       navigator.mediaDevices.enumerateDevices().then(function (all) {
-        var ids = saved(), named = false;
+        var ids = chosen(), named = false;
         var out = [{ id: '', label: 'System default', on: ids.indexOf('') !== -1 }];
         all.forEach(function (d) {
           if (d.kind !== 'audiooutput' || d.deviceId === 'default' || d.deviceId === 'communications') return;
@@ -1477,7 +1492,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     h.textContent = 'Audio outputs (tick one or more)';
     h.style.cssText = 'padding:6px 12px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#aab;';
     panel.appendChild(h);
-    var cur = saved();
+    var cur = chosen();
     var n = 0;
     function addOut(id, label) {
       n++;
