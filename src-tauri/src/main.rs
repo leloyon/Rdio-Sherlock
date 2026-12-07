@@ -86,6 +86,18 @@ fn hold_popup(secs: u64) {
         *g = Some(Instant::now() + std::time::Duration::from_secs(secs));
     }
 }
+/// True while the pop-up window was shown so that it cannot take the keyboard
+/// focus (so a pop-up never interrupts typing in another app). It becomes
+/// focusable again when it is clicked, hidden, or pop-up mode ends.
+#[allow(dead_code)]
+static NOACT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn restore_focusable<R: Runtime>(w: &tauri::WebviewWindow<R>) {
+    if NOACT.swap(false, Ordering::SeqCst) {
+        let _ = w.set_focusable(true);
+    }
+}
 static MINI_OPACITY: AtomicU32 = AtomicU32::new(100);
 static MINI_CORNER: AtomicU32 = AtomicU32::new(0);
 static EFFECTIVE_MUTE: AtomicBool = AtomicBool::new(false);
@@ -395,21 +407,48 @@ fn start_tick_thread<R: Runtime>(app: AppHandle<R>) {
                     let base = if mini { pct * 255.0 / 100.0 } else { 255.0 };
                     let hwnd = w.hwnd().ok().map(|h| h.0 as isize);
                     let mut target: f32 = 1.0;
+                    // outside pop-up mode the window must behave normally again
+                    if NOACT.load(Ordering::SeqCst) && !(mini && POPUP.load(Ordering::SeqCst)) {
+                        restore_focusable(w);
+                    }
                     if mini && POPUP.load(Ordering::SeqCst) {
                         // pop-up mode: fade in for a call, fade out afterwards
                         let held = POPUP_HOLD
                             .lock()
                             .map(|g| g.map(|t| t > Instant::now()).unwrap_or(false))
                             .unwrap_or(false);
+                        // something the person asked for (menu, audio list): normal focus
+                        if held {
+                            restore_focusable(w);
+                        }
                         let visible = w.is_visible().unwrap_or(true);
                         if active && !visible {
                             if !winpower::fullscreen_app_active() {
                                 fade = 0.0;
                                 if let Some(h) = hwnd {
+                                    // Showing a window normally takes the keyboard
+                                    // focus (interrupting typing in another app) and
+                                    // resets its opacity, so it flashes in fully
+                                    // before the fade starts. So: cloak it (nothing
+                                    // is drawn), show it without focus, put the
+                                    // opacity back to 0, then uncloak.
+                                    let prev = winpower::foreground();
+                                    winpower::cloak(h, true);
                                     winpower::set_alpha(h, 0);
+                                    NOACT.store(true, Ordering::SeqCst);
+                                    let _ = w.set_focusable(false);
+                                    let _ = w.show();
+                                    let _ = w.is_visible(); // wait until it has been shown
+                                    winpower::set_alpha(h, 0);
+                                    winpower::give_back_focus(h, prev);
+                                    winpower::cloak(h, false);
                                     last_alpha = 0;
+                                } else {
+                                    let _ = w.show();
                                 }
-                                let _ = w.show();
+                                // the page may still have its animations paused
+                                // from when the window was last hidden
+                                let _ = w.eval(UNQUIET_JS);
                             }
                         } else if visible && !active && !held && last_active.elapsed() > std::time::Duration::from_secs(4) {
                             target = 0.0;
@@ -421,6 +460,7 @@ fn start_tick_thread<R: Runtime>(app: AppHandle<R>) {
                         fade = (fade - 0.05).max(0.0);
                         if fade <= 0.0 {
                             let _ = w.hide();
+                            restore_focusable(w);
                         }
                     }
                     fast = fade > 0.0 && fade < 1.0;
@@ -514,6 +554,32 @@ mod winpower {
         fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
         fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn IsWindow(hwnd: isize) -> i32;
+    }
+
+    /// The window that has the keyboard focus right now (0 if none).
+    pub fn foreground() -> isize {
+        unsafe { GetForegroundWindow() }
+    }
+
+    /// If `hwnd` has taken the keyboard focus, hand it back to `prev`.
+    pub fn give_back_focus(hwnd: isize, prev: isize) {
+        unsafe {
+            if prev != 0 && prev != hwnd && IsWindow(prev) != 0 && GetForegroundWindow() == hwnd {
+                SetForegroundWindow(prev);
+            }
+        }
+    }
+
+    /// Makes a window invisible to the screen without hiding it (DWM cloak),
+    /// so it can be shown and restyled without any flash.
+    pub fn cloak(hwnd: isize, on: bool) {
+        unsafe {
+            let v: u32 = if on { 1 } else { 0 };
+            DwmSetWindowAttribute(hwnd, 13, &v as *const u32 as *const core::ffi::c_void, 4);
+        }
     }
 
     pub fn local_minutes() -> u32 {
@@ -795,6 +861,14 @@ const MINI_SCRIPT: &str = r##"(function () {
   window.addEventListener('dblclick', function (e) {
     if (state.on) { e.stopImmediatePropagation(); e.preventDefault(); }
   }, true);
+  // A pop-up appears without taking the keyboard focus; once the mini player
+  // is clicked it may have it (so its menu and Esc work).
+  function touched() {
+    if (!state.on) return;
+    try { window.__TAURI__.event.emit('rdio-mini-touch', true); } catch (e) {}
+  }
+  window.addEventListener('click', touched, true);
+  window.addEventListener('contextmenu', touched, true);
   var qm = null;
   function closeQuick() { if (qm) { qm.remove(); qm = null; emitHold(false); } }
   // The normal right-click menu is taller than the mini window, so the mini
@@ -2927,6 +3001,16 @@ fn main() {
                         }
                     }
                     let _ = refresh_tray_menu(&h2);
+                });
+                // clicking the mini player (or right-clicking it) means the person
+                // is using it, so it may take the keyboard focus from then on
+                let h3 = app.handle().clone();
+                app.listen("rdio-mini-touch", move |_ev| {
+                    let _ = &h3;
+                    #[cfg(windows)]
+                    if let Some(w) = h3.get_webview_window("main") {
+                        restore_focusable(&w);
+                    }
                 });
                 app.listen("rdio-mini-state", move |ev| {
                     MINI_ON.store(ev.payload().trim().trim_matches('"') == "true", Ordering::SeqCst);
