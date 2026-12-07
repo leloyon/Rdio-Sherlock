@@ -809,10 +809,6 @@ const MINI_SCRIPT: &str = r##"(function () {
     kf.id = 'rdio-mini-kf';
     kf.textContent = '@keyframes rdioPulse{0%,100%{opacity:.4}50%{opacity:1}}';
     overlay.appendChild(kf);
-    overlay.addEventListener('contextmenu', function (e) {
-      e.preventDefault(); e.stopPropagation();
-      quickMenu();
-    });
     dot = document.createElement('div');
     dot.style.cssText = 'flex:none;width:12px;height:12px;padding:6px;margin:-6px;box-sizing:content-box;background-clip:content-box;border-radius:50%;background:#566070;transition:background .3s,box-shadow .3s;cursor:pointer;';
     dot.title = 'Turn live feed on / off';
@@ -887,10 +883,10 @@ const MINI_SCRIPT: &str = r##"(function () {
   }
   window.addEventListener('click', touched, true);
   window.addEventListener('contextmenu', touched, true);
-  var qm = null, qmBody = null, openSec = '', menuExpanded = false;
+  var qm = null, qmBody = null, audioBox = null, openSec = '', menuExpanded = false;
   function closeQuick() {
     if (!qm) return;
-    qm.remove(); qm = null; qmBody = null; openSec = '';
+    qm.remove(); qm = null; qmBody = null; audioBox = null; openSec = '';
     if (menuExpanded) { menuExpanded = false; state.expand(false); }
     else emitHold(false);
   }
@@ -956,6 +952,7 @@ const MINI_SCRIPT: &str = r##"(function () {
         qmBody.appendChild(mrow(v + '%', { sub: true, check: op === v, fn: function () { act('opa:' + v); } }));
       });
     });
+    if (audioBox) qmBody.appendChild(audioBox);
     section('mini', 'Mini player', '', function () {
       qmBody.appendChild(mrow('Pop-up mode', { sub: true, check: !!P.popup, fn: function () { act('popup'); } }));
       qmBody.appendChild(mrow('Start as mini player', { sub: true, check: !!P.startMini, fn: function () { act('start_mini'); } }));
@@ -966,10 +963,6 @@ const MINI_SCRIPT: &str = r##"(function () {
       });
       qmBody.appendChild(mrow('Full view', { sub: true, fn: function () { closeQuick(); state.exit(); } }));
     });
-    qmBody.appendChild(mrow('Audio output…', { fn: function () {
-      closeQuick();
-      setTimeout(function () { try { window.__rdioPickAudio(); } catch (e) {} }, 300);
-    } }));
     qmBody.scrollTop = keep;
   }
   // The normal right-click menu is taller than the mini window, so the mini
@@ -991,9 +984,19 @@ const MINI_SCRIPT: &str = r##"(function () {
     overlay.appendChild(qm);
     menuExpanded = true;
     state.expand(true, 400);
+    audioBox = document.createElement('div');
     renderMenu();
+    var mine = qm;
+    if (window.__rdioFillAudio) window.__rdioFillAudio(audioBox, { alive: function () { return qm === mine; } });
   }
   window.__rdioPrefsChanged = function () { renderMenu(); };
+  // Right-click anywhere on the mini player, including the thin strip along its
+  // top edge that sits above the card.
+  window.addEventListener('contextmenu', function (e) {
+    if (!state.on || !overlay) return;
+    e.preventDefault(); e.stopPropagation();
+    if (qm) closeQuick(); else quickMenu();
+  }, true);
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeQuick(); });
   // clicking outside the window (another app, the desktop) also closes it
   window.addEventListener('blur', closeQuick);
@@ -1712,6 +1715,69 @@ const AUDIO_SCRIPT: &str = r##"(function () {
       }, function () { cb([], false); });
     } catch (e) { cb([], false); }
   };
+  // Fills a box with the audio outputs: a tick box per device, a volume
+  // slider under each ticked one, and the keep-awake setting. Used by the
+  // right-click menus (opts.alive() says whether the menu is still open and
+  // opts.onChange() is called after each redraw).
+  window.__rdioFillAudio = function (box, opts) {
+    opts = opts || {};
+    function item(text, fn) {
+      var el = document.createElement('div');
+      el.textContent = text;
+      el.style.cssText = 'padding:8px 12px;font-size:13px;color:#f2f2f2;border-radius:5px;cursor:pointer;user-select:none;';
+      el.addEventListener('mouseenter', function () { el.style.background = 'rgba(255,255,255,0.10)'; });
+      el.addEventListener('mouseleave', function () { el.style.background = 'transparent'; });
+      el.addEventListener('click', function (e) { e.stopPropagation(); fn(); });
+      return el;
+    }
+    window.__rdioAudioDevices(function (list, named) {
+      if (opts.alive && !opts.alive()) return;
+      function draw() {
+        box.textContent = '';
+        var head = document.createElement('div');
+        head.textContent = 'Audio outputs';
+        head.style.cssText = 'padding:8px 12px 2px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#aab;border-top:1px solid rgba(255,255,255,0.10);margin-top:4px;';
+        box.appendChild(head);
+        list.forEach(function (d, i) {
+          var el = item((d.on ? '\u2611 ' : '\u2610 ') + 'Output ' + (i + 1) + ' \u00b7 ' + d.label, function () {
+            var ids = window.__rdioToggleAudio(d.id);
+            list.forEach(function (x) { x.on = ids.indexOf(x.id) !== -1; });
+            draw();
+          });
+          el.style.whiteSpace = 'nowrap'; el.style.overflow = 'hidden'; el.style.textOverflow = 'ellipsis';
+          if (d.on) {
+            var sl = document.createElement('input');
+            sl.type = 'range'; sl.min = '0'; sl.max = '100'; sl.step = '1';
+            sl.value = String(Math.round(lvl(d.id) * 100));
+            sl.title = 'Volume for this output';
+            sl.style.cssText = 'display:block;width:100%;box-sizing:border-box;height:14px;margin:6px 0 0;accent-color:#6aa8ff;cursor:pointer;';
+            ['click', 'mousedown', 'contextmenu'].forEach(function (ev) { sl.addEventListener(ev, function (e) { e.stopPropagation(); }); });
+            sl.addEventListener('input', function () { window.__rdioSetLevel(d.id, sl.value / 100, false); });
+            sl.addEventListener('change', function () { window.__rdioSetLevel(d.id, sl.value / 100, true); });
+            el.style.overflow = 'visible';
+            el.appendChild(sl);
+          }
+          box.appendChild(el);
+        });
+        if (!named) {
+          box.appendChild(item('Show device names\u2026', function () {
+            try {
+              navigator.mediaDevices.getUserMedia({ audio: true }).then(function (st) {
+                st.getTracks().forEach(function (t) { t.stop(); });
+                window.__rdioFillAudio(box, opts);
+              }, function () {});
+            } catch (e) {}
+          }));
+        }
+        box.appendChild(item((window.__rdioKeepAwake() ? '\u2611 ' : '\u2610 ') + 'Keep devices awake', function () {
+          window.__rdioKeepAwake(!window.__rdioKeepAwake());
+          draw();
+        }));
+        if (opts.onChange) opts.onChange();
+      }
+      draw();
+    });
+  };
   var panel = null;
   var expanded = false;
   function removePanel() { if (panel) { panel.remove(); panel = null; } }
@@ -1792,7 +1858,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         }, function () { show(devices, 'Permission was not given, so names are hidden.'); });
       }));
     }
-    panel.appendChild(row('Keep devices awake (stops delayed call starts)', window.__rdioKeepAwake(), function () {
+    panel.appendChild(row('Keep devices awake', window.__rdioKeepAwake(), function () {
       window.__rdioKeepAwake(!window.__rdioKeepAwake());
       show(devices, msg);
     }));
@@ -2296,45 +2362,14 @@ const INIT_SCRIPT: &str = r##"(function () {
     menu.style.maxWidth = '340px';
     var outBox = document.createElement('div');
     menu.appendChild(outBox);
-    menu.appendChild(mkCtxItem('Audio output\u2026', function () {
-      if (window.__rdioPickAudio) window.__rdioPickAudio();
-    }));
     document.body.appendChild(menu);
     function place() {
       menu.style.left = Math.max(8, Math.min(e.clientX, window.innerWidth - menu.offsetWidth - 8)) + 'px';
       menu.style.top = Math.max(8, Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 8)) + 'px';
     }
     place();
-    if (window.__rdioAudioDevices) {
-      window.__rdioAudioDevices(function (list, named) {
-        if (ctxMenu !== menu || !named) return;
-        var head = document.createElement('div');
-        head.textContent = 'Audio outputs';
-        head.style.cssText = 'padding:6px 12px 2px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#aab;border-top:1px solid rgba(255,255,255,0.10);margin-top:4px;';
-        outBox.appendChild(head);
-        var els = [];
-        function paintAll() {
-          list.forEach(function (d, i) {
-            els[i].textContent = (d.on ? '\u2611 ' : '\u2610 ') + 'Output ' + (i + 1) + ' \u00b7 ' + d.label;
-          });
-        }
-        list.forEach(function (d, i) {
-          var el = document.createElement('div');
-          el.style.cssText = 'padding:8px 12px;font-size:13px;color:#f2f2f2;border-radius:5px;cursor:pointer;user-select:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
-          el.addEventListener('mouseenter', function () { el.style.background = 'rgba(255,255,255,0.10)'; });
-          el.addEventListener('mouseleave', function () { el.style.background = 'transparent'; });
-          el.addEventListener('click', function () {
-            if (!window.__rdioToggleAudio) return;
-            var ids = window.__rdioToggleAudio(d.id);
-            list.forEach(function (x) { x.on = ids.indexOf(x.id) !== -1; });
-            paintAll();
-          });
-          els.push(el);
-          outBox.appendChild(el);
-        });
-        paintAll();
-        place();
-      });
+    if (window.__rdioFillAudio) {
+      window.__rdioFillAudio(outBox, { alive: function () { return ctxMenu === menu; }, onChange: place });
     }
   });
   document.addEventListener('mousedown', function (e) {
@@ -2470,11 +2505,21 @@ fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
                     }
                 }
                 "mini" => {
-                    hold_popup(20);
                     if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                        let _ = window.eval("if(window.__rdioMini){window.__rdioMini.toggle();}");
+                        if MINI_ON.load(Ordering::SeqCst) {
+                            // already in mini mode: this shows or hides the mini card
+                            if window.is_visible().unwrap_or(true) {
+                                let _ = window.hide();
+                            } else {
+                                hold_popup(20);
+                                let _ = window.show();
+                            }
+                        } else {
+                            hold_popup(20);
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                            let _ = window.eval("if(window.__rdioMini){window.__rdioMini.toggle();}");
+                        }
                     }
                 }
                 "start_hidden" => {
