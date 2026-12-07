@@ -8,13 +8,12 @@ And yes, before anyone complains - this app was coded primarily by AI, but has b
 
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-blue) ![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%202-orange)
 
-
 <h2 align="center">Screenshots</h2>
 
 <table align="center">
   <tr>
     <td align="center" width="50%">
-      <img src="https://github.com/user-attachments/assets/f273318c-9f3b-4a08-b432-4fc825757b3c" alt="Rdio Sherlock main window" width="100%">
+      <img src="https://github.com/user-attachments/assets/cb51c3e2-52ce-47a2-acc3-18559709eb9a" alt="Rdio Sherlock main window" width="100%">
       <br><sub><b>Main window</b><br>The scanner, in its own app window</sub>
     </td>
     <td align="center" width="50%">
