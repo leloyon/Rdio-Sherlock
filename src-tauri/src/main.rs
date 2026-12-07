@@ -1238,6 +1238,41 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   }
   // squared so the slider feels even to the ear
   function lgain(id) { var v = lvl(id); return v * v; }
+  // Keep-awake: a Bluetooth speaker (or any device with power saving) can go
+  // idle between calls and then clip or delay the start of the next one. A
+  // constant, inaudible 20 Hz tone (about -54 dB, below what speakers
+  // reproduce) keeps the stream and the device active. On by default.
+  var AKEY = 'rdio-sherlock-keep-awake';
+  function keepOn() { try { return localStorage.getItem(AKEY) !== '0'; } catch (e) { return true; } }
+  function keepStart(ctx, dest) {
+    try {
+      var osc = ctx.createOscillator();
+      var g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 20;
+      g.gain.value = 0.002;
+      osc.connect(g);
+      g.connect(dest);
+      osc.start();
+      return { stop: function () { try { osc.stop(); } catch (e) {} try { osc.disconnect(); g.disconnect(); } catch (e) {} } };
+    } catch (e) { return null; }
+  }
+  function applyKeep() {
+    var on = keepOn();
+    infos.forEach(function (info) {
+      if (on && !info.keep && info.real) info.keep = keepStart(info.ctx, info.real);
+      if (!on && info.keep) { info.keep.stop(); info.keep = null; }
+      Object.keys(info.outs).forEach(function (id) {
+        var o = info.outs[id];
+        if (on && !o.keep && o.ctx) o.keep = keepStart(o.ctx, o.ctx.destination);
+        if (!on && o.keep) { o.keep.stop(); o.keep = null; }
+      });
+    });
+  }
+  window.__rdioKeepAwake = function (v) {
+    if (v !== undefined) { try { localStorage.setItem(AKEY, v ? '1' : '0'); } catch (e) {} applyKeep(); }
+    return keepOn();
+  };
   function applyLevels() {
     var ids = effective(chosen());
     infos.forEach(function (info) {
@@ -1504,6 +1539,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   }
   function stopOut(o) {
     o.dead = true;
+    try { if (o.keep) o.keep.stop(); } catch (e) {}
     try { o.node.onaudioprocess = null; } catch (e) {}
     try { o.node.disconnect(); } catch (e) {}
     try { o.ch.port2.close(); } catch (e) {}
@@ -1569,6 +1605,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     var c = info.ctx;
     try { if (c.setSinkId) safe(c.setSinkId(ids[0])); } catch (e) {}
     try { if (info.pgain) info.pgain.gain.value = lgain(ids[0]); } catch (e) {}
+    applyKeep();
     if (!info.master || !info.real || !RealAC || typeof MessageChannel === 'undefined') return;
     var want = ids.slice(1);
     Object.keys(info.outs).forEach(function (id) {
@@ -1590,6 +1627,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         } else bad();
       } catch (e) {}
     });
+    applyKeep();
   }
   // The browser can keep a context suspended until the page has had a click;
   // keep nudging any extra output that is not running.
@@ -1640,6 +1678,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   function applyAll() {
     infos.forEach(applyCtx);
     applyLevels();
+    applyKeep();
     document.querySelectorAll('audio,video').forEach(applyEl);
   }
   // Ticks or unticks one output. Unticking the last one falls back to the
@@ -1753,6 +1792,10 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         }, function () { show(devices, 'Permission was not given, so names are hidden.'); });
       }));
     }
+    panel.appendChild(row('Keep devices awake (stops delayed call starts)', window.__rdioKeepAwake(), function () {
+      window.__rdioKeepAwake(!window.__rdioKeepAwake());
+      show(devices, msg);
+    }));
     if (msg) panel.appendChild(note(msg));
     panel.appendChild(row('Close', null, closePanel));
     document.body.appendChild(panel);
