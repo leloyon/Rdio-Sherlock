@@ -40,13 +40,12 @@ And yes, before anyone complains - this app was coded primarily by AI, but has b
 
 - **Bring your own server** — a setup screen takes any rdio-scanner server address plus an optional access code, and remembers it per machine
 - **Multiple servers** — keep a list of saved servers, switch between them with one click, and remove the ones you no longer use (tray → Servers…)
-- **Self-updating (Windows)** — checks GitHub releases, downloads the new exe, verifies its SHA-256 checksum, swaps it in and restarts. Install from the tray (Updates) or switch on *Install updates automatically*, which waits until no call is playing
 - **Crash recovery** — if the page stops responding, the app reloads it, and restarts itself if that doesn't help (at most once every 30 minutes)
 - **Lives in the tray** — closing the window tucks the app into the system tray and the audio keeps playing; single-instance, so launching it again just brings the window back
-- **Mini-player** — a compact notification-style box showing the current call. Change the opacity and leave it sit, drag it wherever you want, or enable pop-up mode and it will only appear during active calls. Right-click the mini-player for the same menu as the tray (mute, snooze, quiet hours, opacity, corner, audio output). Each ticked audio output has its own volume slider in the Audio output panel. A built-in "Keep devices awake" setting (on by default) stops Bluetooth speakers from sleeping between calls.
-- **Last call in the tray tooltip** — hover the tray icon while idle to see the last talkgroup heard and when
+- **Mini-player** — a compact notification-style box showing the current call. Change the opacity and leave it sit, drag it wherever you want, or enable pop-up mode and it will only appear during active calls. Right-click the mini-player for the same menu as the tray (mute, snooze, quiet hours, opacity, corner, audio output).
+- **Last call in the tray tooltip** — hover the tray icon while idle to see the last talkgroup heard and when.
 - **Start on login** — an optional tray-menu checkbox registers the app with Windows startup
-- **Multiple audio outputs** — play to several speakers or headphones at the same time. Right-click the window and tick as many outputs as you like (Output 1, Output 2, …); the choice is remembered. Extra outputs run about a fifth of a second behind the first one
+- **Multiple audio outputs** — play to several speakers or headphones at the same time. control their volume individually. A built-in "Keep devices awake" setting (on by default) stops Bluetooth speakers from sleeping between calls. Right-click the window or go to "Audio output" in the tray options, and tick as many outputs as you like (Output 1, Output 2, …); the choice is remembered. Note that extra outputs run about a fifth of a second behind the first one.
 - **Tray controls** — Mute, Snooze, Quiet hours, Mini player, Audio output, Startup options, Updates, Servers.
 
 ## Using it
