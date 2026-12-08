@@ -1,5 +1,8 @@
 # Rdio Sherlock
 
+<img width="2048" height="768" alt="ad2a3158-dd54-455f-b5a7-fe8ac66a4a63" src="https://github.com/user-attachments/assets/60e22b37-1812-47e0-86ba-6ac84196d442" />
+
+
 A small, portable Windows desktop player for [rdio-scanner](https://github.com/chuot/rdio-scanner) servers — built for listening in the background, all day, without a browser window getting in the way.
 
 Point it at **any** rdio-scanner server, enter the access code if that server uses one, and it just plays. Your server is remembered on that machine, so after the first setup it connects on its own every launch.
