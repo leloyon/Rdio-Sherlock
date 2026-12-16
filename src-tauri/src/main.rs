@@ -2381,6 +2381,26 @@ const INIT_SCRIPT: &str = r##"(function () {
   window.addEventListener('blur', closeCtxMenu);
 })();"##;
 
+/// Shows the window above every other app. Windows often refuses to give the
+/// keyboard focus to a background app, so the window is also made topmost for
+/// a moment (and put back afterwards unless "Always on top" was already on).
+fn bring_to_front<R: Runtime>(w: &tauri::WebviewWindow<R>) {
+    let _ = w.show();
+    let _ = w.unminimize();
+    let was_top = w.is_always_on_top().unwrap_or(false);
+    if !was_top {
+        let _ = w.set_always_on_top(true);
+    }
+    let _ = w.set_focus();
+    if !was_top {
+        let w2 = w.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let _ = w2.set_always_on_top(false);
+        });
+    }
+}
+
 /// One menu action, shared by the tray menu and the mini player's own menu.
 fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     match id {
@@ -2497,8 +2517,7 @@ fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
                 "audio" => {
                     hold_popup(30);
                     if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
+                        bring_to_front(&window);
                         let _ = window.eval(
                             "if(window.__rdioPickAudio){window.__rdioPickAudio();}",
                         );
@@ -2561,8 +2580,48 @@ fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     }
 }
 
+/// What the tray menu was last built from. The menu is only rebuilt (and the
+/// old one freed) when something it shows has really changed: replacing a
+/// native menu is the riskiest thing the app does, and it must never happen
+/// needlessly, least of all while the person has the menu open.
+static TRAY_SIG: Mutex<String> = Mutex::new(String::new());
+
 fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let muted = MUTED.load(Ordering::SeqCst);
+    let autostart_on = autostart_enabled();
+    let sig = {
+        #[allow(unused_mut)]
+        let mut s = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            muted,
+            snooze_minutes_left(),
+            quiet_text(app),
+            MINI_OPACITY.load(Ordering::SeqCst),
+            MINI_CORNER.load(Ordering::SeqCst),
+            POPUP.load(Ordering::SeqCst),
+            START_MINI.load(Ordering::SeqCst),
+            autostart_on,
+            START_HIDDEN.load(Ordering::SeqCst),
+            AUTO_LIVE.load(Ordering::SeqCst),
+            KEEP_AWAKE.load(Ordering::SeqCst),
+        );
+        #[cfg(windows)]
+        {
+            let latest = UPDATE_LATEST.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+            s.push_str(&format!(
+                "|{}|{}|{}",
+                UPDATE_STATE.load(Ordering::SeqCst),
+                latest,
+                AUTO_UPDATE.load(Ordering::SeqCst)
+            ));
+        }
+        s
+    };
+    if let Ok(last) = TRAY_SIG.lock() {
+        if *last == sig && app.tray_by_id("tray").is_some() {
+            return Ok(());
+        }
+    }
     let sep = |a: &AppHandle<R>| PredefinedMenuItem::separator(a);
 
     let mute = MenuItem::with_id(app, "mute", if muted { "Unmute" } else { "Mute" }, true, None::<&str>)?;
@@ -2642,7 +2701,7 @@ fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let audio = MenuItem::with_id(app, "audio", "Audio output…", true, None::<&str>)?;
 
     // Startup & power
-    let autostart = CheckMenuItem::with_id(app, "autostart", "Start on login", true, autostart_enabled(), None::<&str>)?;
+    let autostart = CheckMenuItem::with_id(app, "autostart", "Start on login", true, autostart_on, None::<&str>)?;
     let start_hidden = CheckMenuItem::with_id(app, "start_hidden", "Start minimized to tray", true, START_HIDDEN.load(Ordering::SeqCst), None::<&str>)?;
     let auto_live = CheckMenuItem::with_id(app, "auto_live", "Start Live Feed automatically", true, AUTO_LIVE.load(Ordering::SeqCst), None::<&str>)?;
     let keep_awake = CheckMenuItem::with_id(app, "keep_awake", "Keep PC awake (screen can still turn off)", true, KEEP_AWAKE.load(Ordering::SeqCst), None::<&str>)?;
@@ -2694,7 +2753,11 @@ fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     items.push(&quit);
     let menu = Menu::with_items(app, &items)?;
     if let Some(tray) = app.tray_by_id("tray") {
-        let _ = tray.set_menu(Some(menu));
+        if tray.set_menu(Some(menu)).is_ok() {
+            if let Ok(mut last) = TRAY_SIG.lock() {
+                *last = sig;
+            }
+        }
     }
     Ok(())
 }
