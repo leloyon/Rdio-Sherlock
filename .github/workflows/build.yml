@@ -24,7 +24,7 @@ jobs:
             artifact: Rdio-Sherlock
             file: src-tauri/target/release/rdio-scanner-anywhere.exe
             out: Rdio-Sherlock.exe
-          - os: macos-latest
+          - os: macos-14
             artifact: Rdio-Sherlock-macOS
             file: src-tauri/target/release/rdio-scanner-anywhere
             out: Rdio-Sherlock-macOS
