@@ -71,6 +71,8 @@ static AUTO_LIVE: AtomicBool = AtomicBool::new(true);
 /// Optional: start in the mini player. Off by default (the app always opens
 /// in full view); applied once per app run, after the scanner page loads.
 static START_MINI: AtomicBool = AtomicBool::new(false);
+/// Let the pop-up mini player appear even while a fullscreen app has the screen.
+static OVER_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static MINI_STARTED: AtomicBool = AtomicBool::new(false);
 /// Pop-up mode: while the mini player is active, its window only appears
 /// during a call and fades away shortly after.
@@ -253,12 +255,13 @@ fn sync_mute<R: Runtime>(app: &AppHandle<R>) -> bool {
 fn push_state<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.eval(&format!(
-            "window.__rdioPrefs={{autoLive:{},miniCorner:{},miniOpacity:{},popup:{},startMini:{},muted:{},snoozeLeft:{},quiet:{}}};if(window.__rdioPrefsChanged)window.__rdioPrefsChanged();",
+            "window.__rdioPrefs={{autoLive:{},miniCorner:{},miniOpacity:{},popup:{},startMini:{},overFs:{},muted:{},snoozeLeft:{},quiet:{}}};if(window.__rdioPrefsChanged)window.__rdioPrefsChanged();",
             AUTO_LIVE.load(Ordering::SeqCst),
             MINI_CORNER.load(Ordering::SeqCst),
             MINI_OPACITY.load(Ordering::SeqCst),
             POPUP.load(Ordering::SeqCst),
             START_MINI.load(Ordering::SeqCst),
+            OVER_FULLSCREEN.load(Ordering::SeqCst),
             MUTED.load(Ordering::SeqCst),
             snooze_minutes_left(),
             format!(
@@ -274,7 +277,7 @@ fn push_state<R: Runtime>(app: &AppHandle<R>) {
 
 /// Only these menu actions may be requested by the page (the mini player).
 fn mini_action_allowed(id: &str) -> bool {
-    matches!(id, "mute" | "snooze_off" | "quiet_off" | "start_mini" | "popup")
+    matches!(id, "mute" | "snooze_off" | "quiet_off" | "start_mini" | "popup" | "over_fullscreen")
         || id.strip_prefix("snooze_").map_or(false, |m| matches!(m, "15" | "30" | "60" | "120"))
         || id.strip_prefix("opa:").map_or(false, |m| matches!(m, "100" | "85" | "70" | "50"))
         || id.strip_prefix("corner:").map_or(false, |m| matches!(m, "0" | "1" | "2" | "3" | "4" | "5" | "6"))
@@ -441,7 +444,7 @@ fn start_tick_thread<R: Runtime>(app: AppHandle<R>) {
                         }
                         let visible = w.is_visible().unwrap_or(true);
                         if active && !visible {
-                            if !winpower::fullscreen_app_active() {
+                            if OVER_FULLSCREEN.load(Ordering::SeqCst) || !winpower::fullscreen_app_active() {
                                 fade = 0.0;
                                 if let Some(h) = hwnd {
                                     // Showing a window normally takes the keyboard
@@ -706,7 +709,7 @@ const MINI_SCRIPT: &str = r##"(function () {
     try { window.__TAURI__.event.emit('rdio-mini-state', on); } catch (e) {}
   }
   emitMini(false);
-  var overlay = null, mainEl = null, subEl = null, dot = null, timer = null;
+  var overlay = null, mainEl = null, subEl = null, dot = null, timer = null, listenEl = null;
   var lastCall = '';
   var recent = [];
   var curName = '';
@@ -738,6 +741,20 @@ const MINI_SCRIPT: &str = r##"(function () {
     } catch (e) {}
     return { name: name, sub: [tgid ? 'TGID ' + tgid : '', (label && label !== name) ? label : ''].filter(Boolean).join('  ·  ') };
   }
+  // Listener count: the scanner display shows it as "L: n" (or "n listeners");
+  // find that text, or return -1 when the page doesn't show one.
+  function readListeners() {
+    var disp = document.querySelector('.rdio-display');
+    if (!disp) return -1;
+    var els = disp.querySelectorAll('span, div');
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].children.length > 0) continue;
+      var t = (els[i].textContent || '').trim();
+      var m = t.match(/^(?:L|listeners?)\s*[:=]?\s*(\d+)$/i) || t.match(/^(\d+)\s+listeners?$/i);
+      if (m) return parseInt(m[1], 10);
+    }
+    return -1;
+  }
   function liveBtn() {
     var bs = document.querySelectorAll('button.rdio-button');
     for (var i = 0; i < bs.length; i++) {
@@ -749,6 +766,11 @@ const MINI_SCRIPT: &str = r##"(function () {
     if (!overlay) return;
     overlay.title = recent.length ? 'Recent calls\n' + recent.join('\n') : 'No calls heard yet';
     var c = read();
+    if (listenEl) {
+      var ln = readListeners();
+      listenEl.style.display = ln >= 0 ? 'block' : 'none';
+      if (ln >= 0) listenEl.textContent = '\uD83D\uDC65 ' + ln;
+    }
     var disp0 = document.querySelector('.rdio-display');
     var nolink = !!(disp0 && (disp0.textContent || '').indexOf('NO LINK') !== -1);
     var led = document.querySelector('.rdio-status .led');
@@ -826,6 +848,10 @@ const MINI_SCRIPT: &str = r##"(function () {
     subEl.style.cssText = 'margin-top:3px;font-size:12px;color:#8e9bb0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
     [col, mainEl, subEl].forEach(function (el) { el.setAttribute('data-tauri-drag-region', ''); });
     col.appendChild(mainEl); col.appendChild(subEl);
+    listenEl = document.createElement('div');
+    listenEl.title = 'Listeners on this server';
+    listenEl.style.cssText = 'position:absolute;right:50px;bottom:7px;font-size:11px;color:#8e9bb0;pointer-events:none;display:none;';
+    overlay.appendChild(listenEl);
     var exp = document.createElement('button');
     exp.type = 'button';
     exp.textContent = '⤢';
@@ -955,6 +981,7 @@ const MINI_SCRIPT: &str = r##"(function () {
     if (audioBox) qmBody.appendChild(audioBox);
     section('mini', 'Mini player', '', function () {
       qmBody.appendChild(mrow('Pop-up mode', { sub: true, check: !!P.popup, fn: function () { act('popup'); } }));
+      qmBody.appendChild(mrow('Show over fullscreen apps', { sub: true, check: !!P.overFs, fn: function () { act('over_fullscreen'); } }));
       qmBody.appendChild(mrow('Start as mini player', { sub: true, check: !!P.startMini, fn: function () { act('start_mini'); } }));
       qmBody.appendChild(mrow('Opens in', { sub: true, head: true }));
       var cur = P.miniCorner || 0;
@@ -2488,6 +2515,13 @@ fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
                     push_state(app);
                     let _ = refresh_tray_menu(app);
                 }
+                "over_fullscreen" => {
+                    let on = !OVER_FULLSCREEN.load(Ordering::SeqCst);
+                    OVER_FULLSCREEN.store(on, Ordering::SeqCst);
+                    save_flag(app, "over_fullscreen.txt", on);
+                    push_state(app);
+                    let _ = refresh_tray_menu(app);
+                }
                 "start_mini" => {
                     let on = !START_MINI.load(Ordering::SeqCst);
                     START_MINI.store(on, Ordering::SeqCst);
@@ -2592,7 +2626,7 @@ fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let sig = {
         #[allow(unused_mut)]
         let mut s = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             muted,
             snooze_minutes_left(),
             quiet_text(app),
@@ -2600,6 +2634,7 @@ fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             MINI_CORNER.load(Ordering::SeqCst),
             POPUP.load(Ordering::SeqCst),
             START_MINI.load(Ordering::SeqCst),
+            OVER_FULLSCREEN.load(Ordering::SeqCst),
             autostart_on,
             START_HIDDEN.load(Ordering::SeqCst),
             AUTO_LIVE.load(Ordering::SeqCst),
@@ -2696,7 +2731,8 @@ fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let corner_menu = Submenu::with_items(app, "Opens in", true, &crefs)?;
     let popup = CheckMenuItem::with_id(app, "popup", "Pop-up mode (only show during calls)", true, POPUP.load(Ordering::SeqCst), None::<&str>)?;
     let start_mini = CheckMenuItem::with_id(app, "start_mini", "Mini Player At Launch", true, START_MINI.load(Ordering::SeqCst), None::<&str>)?;
-    let mini_menu = Submenu::with_items(app, "Mini player", true, &[&mini as &dyn IsMenuItem<R>, &popup, &start_mini, &opa_menu, &corner_menu])?;
+    let over_fs = CheckMenuItem::with_id(app, "over_fullscreen", "Show over fullscreen apps", true, OVER_FULLSCREEN.load(Ordering::SeqCst), None::<&str>)?;
+    let mini_menu = Submenu::with_items(app, "Mini player", true, &[&mini as &dyn IsMenuItem<R>, &popup, &over_fs, &start_mini, &opa_menu, &corner_menu])?;
 
     let audio = MenuItem::with_id(app, "audio", "Audio output…", true, None::<&str>)?;
 
@@ -3237,6 +3273,7 @@ fn main() {
             POPUP.store(load_flag(app.handle(), "popup.txt", false), Ordering::SeqCst);
             AUTO_UPDATE.store(load_flag(app.handle(), "auto_update.txt", false), Ordering::SeqCst);
             START_MINI.store(load_flag(app.handle(), "start_mini.txt", false), Ordering::SeqCst);
+            OVER_FULLSCREEN.store(load_flag(app.handle(), "over_fullscreen.txt", false), Ordering::SeqCst);
             MINI_OPACITY.store(load_u32(app.handle(), "mini_opacity.txt", 100), Ordering::SeqCst);
             MINI_CORNER.store(load_u32(app.handle(), "mini_corner.txt", 0), Ordering::SeqCst);
             reload_quiet(app.handle());
