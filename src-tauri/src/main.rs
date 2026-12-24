@@ -802,8 +802,8 @@ const MINI_SCRIPT: &str = r##"(function () {
     return new C(w, h);
   }
   function read() {
-    var disp = document.querySelector('.rdio-display');
-    var led = document.querySelector('.rdio-status .led');
+    var disp = document.querySelector('.rdio-display, rdio-display');
+    var led = document.querySelector('.rdio-status .led, rdio-status .led');
     if (led && !led.classList.contains('on')) return null;
     var big = disp ? disp.querySelector('.row.big span') : null;
     var name = big ? (big.textContent || '').trim() : '';
@@ -821,7 +821,7 @@ const MINI_SCRIPT: &str = r##"(function () {
   // Listener count: the scanner display shows it as "L: n" (or "n listeners");
   // find that text, or return -1 when the page doesn't show one.
   function readListeners() {
-    var disp = document.querySelector('.rdio-display');
+    var disp = document.querySelector('.rdio-display, rdio-display');
     if (!disp) return -1;
     var els = disp.querySelectorAll('span, div');
     for (var i = 0; i < els.length; i++) {
@@ -848,9 +848,9 @@ const MINI_SCRIPT: &str = r##"(function () {
       listenEl.style.display = ln >= 0 ? 'block' : 'none';
       if (ln >= 0) listenEl.textContent = '\uD83D\uDC65 ' + ln;
     }
-    var disp0 = document.querySelector('.rdio-display');
+    var disp0 = document.querySelector('.rdio-display, rdio-display');
     var nolink = !!(disp0 && (disp0.textContent || '').indexOf('NO LINK') !== -1);
-    var led = document.querySelector('.rdio-status .led');
+    var led = document.querySelector('.rdio-status .led, rdio-status .led');
     var col = '#3fb950';
     if (led) {
       var map = { blue: '#58a6ff', cyan: '#39d0d8', green: '#3fb950', magenta: '#d070e8', orange: '#f0883e', red: '#f85149', white: '#e6edf3', yellow: '#e3c33c' };
@@ -2375,12 +2375,12 @@ const INIT_SCRIPT: &str = r##"(function () {
     } catch (err) {}
   }
   function readTitle() {
-    var disp = document.querySelector('.rdio-display');
+    var disp = document.querySelector('.rdio-display, rdio-display');
     if (!disp) return null;
     if ((disp.textContent || '').indexOf('NO LINK') !== -1) return BASE_TITLE + ' (no link)';
     // The display keeps showing the last talkgroup after a call ends; the LED
     // is only lit while a call is actually playing.
-    var ledEl = document.querySelector('.rdio-status .led');
+    var ledEl = document.querySelector('.rdio-status .led, rdio-status .led');
     if (ledEl && !ledEl.classList.contains('on')) return BASE_TITLE;
     var big = disp.querySelector('.row.big span');
     var name = big ? (big.textContent || '').trim() : '';
