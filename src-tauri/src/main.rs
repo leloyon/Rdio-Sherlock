@@ -333,172 +333,249 @@ fn status_icon<R: Runtime>(app: &AppHandle<R>, state: u32) -> Option<tauri::imag
     Some(tauri::image::Image::new_owned(px, w, h))
 }
 
+/// Everything the tick keeps from one pass to the next.
+#[derive(Clone, Copy)]
+struct TickState {
+    last_slow: Option<Instant>,
+    last_quiet: Option<Instant>,
+    last_loop: Instant,
+    stage: u32,
+    last_icon: u32,
+    last_sig: (bool, bool, bool),
+    last_alpha: i32,
+    last_active: Instant,
+    fade: f32,
+    nolink: bool,
+    active: bool,
+}
+
+impl TickState {
+    fn new() -> Self {
+        TickState {
+            last_slow: None,
+            last_quiet: None,
+            last_loop: Instant::now(),
+            stage: 0,
+            last_icon: 99,
+            last_sig: (false, false, false),
+            last_alpha: -1,
+            last_active: Instant::now(),
+            fade: 1.0,
+            nolink: false,
+            active: false,
+        }
+    }
+}
+
 /// Background loop: applies snooze/quiet-hours, keeps the tray icon status
 /// and the mini-player opacity up to date.
+///
+/// The thread only keeps time. Each pass itself runs on the main (UI) thread,
+/// where the window, webview and tray objects live: touching them from a
+/// background thread 4 times a second is what the crash reports (a corrupted
+/// reference count inside a window handle) point at.
 fn start_tick_thread<R: Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || {
-        let mut last_slow: Option<Instant> = None;
-        let mut last_quiet: Option<Instant> = None;
-        let mut last_loop = Instant::now();
-        let mut stage: u32 = 0;
-        let mut last_icon: u32 = 99;
-        let mut last_sig: (bool, bool, bool) = (false, false, false);
-        let mut last_alpha: i32 = -1;
-        let mut last_active = Instant::now();
-        let mut fade: f32 = 1.0;
-        let mut nolink = false;
-        let mut active = false;
+        let state = std::sync::Arc::new(Mutex::new(TickState::new()));
         // The loop runs every 50 ms only while a window fade is in progress
         // (so fades are smooth) and otherwise every 250 ms, which keeps the
         // app near zero CPU when idle. The slower jobs (title, mute, tray
         // icon) run every 250 ms.
         loop {
-            let win = app.get_webview_window("main");
-            let mut fast = false;
-
-            // after the PC slept the loop gap is large: restart the
-            // heartbeat clock so sleeping is not mistaken for a crash
-            if last_loop.elapsed() > std::time::Duration::from_secs(20) {
-                if let Ok(mut g) = LAST_BEAT.lock() {
-                    if g.is_some() {
-                        *g = Some(Instant::now());
-                    }
-                }
-                stage = 0;
-            }
-            last_loop = Instant::now();
-
-            let slow = last_slow.map(|t| t.elapsed() >= std::time::Duration::from_millis(240)).unwrap_or(true);
-            if slow {
-                last_slow = Some(Instant::now());
-                let title = win.as_ref().and_then(|w| w.title().ok()).unwrap_or_default();
-                nolink = title.ends_with("(no link)");
-                active = !nolink && title != "Rdio Sherlock" && !title.is_empty();
-
-                ACTIVE.store(active, Ordering::SeqCst);
-                if last_quiet.map(|t| t.elapsed() >= std::time::Duration::from_secs(5)).unwrap_or(true) {
-                    last_quiet = Some(Instant::now());
-                    reload_quiet(&app);
-                }
-
-                // crash watchdog (only once the pages have sent a heartbeat)
-                let age = LAST_BEAT.lock().ok().and_then(|g| g.map(|t| t.elapsed().as_secs()));
-                if let Some(age) = age {
-                    if age < 40 {
-                        stage = 0;
-                    } else if age > 150 && stage == 0 {
-                        stage = 1;
-                        if let Some(w) = win.as_ref() {
-                            let _ = w.eval("location.reload()");
-                        }
-                    } else if age > 240 && stage == 1 {
-                        stage = 2;
-                        if recovery_restart_allowed(&app) {
-                            relaunch_soon(&app);
-                        }
-                    }
-                }
-                let changed = sync_mute(&app);
-                let sn = snoozed();
-                let qn = quiet_now();
-                let sig = (sn, qn, MUTED.load(Ordering::SeqCst));
-                if changed || sig != last_sig {
-                    last_sig = sig;
-                    let _ = refresh_tray_menu(&app);
-                }
-                // tray icon status: muted/snoozed red, quiet hours blue,
-                // no link amber, call playing green
-                let state = if sig.2 || sn { 2 } else if qn { 3 } else if nolink { 4 } else if active { 1 } else { 0 };
-                if state != last_icon {
-                    last_icon = state;
-                    if let (Some(tray), Some(img)) = (app.tray_by_id("tray"), status_icon(&app, state)) {
-                        let _ = tray.set_icon(Some(img));
-                    }
-                }
-            }
-            if active {
-                last_active = Instant::now();
-            }
-
-            #[cfg(windows)]
-            if let Some(w) = win.as_ref() {
-                if let (Ok(size), Ok(sf)) = (w.inner_size(), w.scale_factor()) {
-                    let mini = MINI_ON.load(Ordering::SeqCst) && (size.width as f64 / sf) < 450.0;
-                    let pct = MINI_OPACITY.load(Ordering::SeqCst).clamp(30, 100) as f32;
-                    let base = if mini { pct * 255.0 / 100.0 } else { 255.0 };
-                    let hwnd = w.hwnd().ok().map(|h| h.0 as isize);
-                    let mut target: f32 = 1.0;
-                    // outside pop-up mode the window must behave normally again
-                    if NOACT.load(Ordering::SeqCst) && !(mini && POPUP.load(Ordering::SeqCst)) {
-                        restore_focusable(w);
-                    }
-                    if mini && POPUP.load(Ordering::SeqCst) {
-                        // pop-up mode: fade in for a call, fade out afterwards
-                        let held = POPUP_HOLD
-                            .lock()
-                            .map(|g| g.map(|t| t > Instant::now()).unwrap_or(false))
-                            .unwrap_or(false);
-                        // something the person asked for (menu, audio list): normal focus
-                        if held {
-                            restore_focusable(w);
-                        }
-                        let visible = w.is_visible().unwrap_or(true);
-                        if active && !visible {
-                            if OVER_FULLSCREEN.load(Ordering::SeqCst) || !winpower::fullscreen_app_active() {
-                                fade = 0.0;
-                                if let Some(h) = hwnd {
-                                    // Showing a window normally takes the keyboard
-                                    // focus (interrupting typing in another app) and
-                                    // resets its opacity, so it flashes in fully
-                                    // before the fade starts. So: cloak it (nothing
-                                    // is drawn), show it without focus, put the
-                                    // opacity back to 0, then uncloak.
-                                    let prev = winpower::foreground();
-                                    winpower::cloak(h, true);
-                                    winpower::set_alpha(h, 0);
-                                    NOACT.store(true, Ordering::SeqCst);
-                                    let _ = w.set_focusable(false);
-                                    let _ = w.show();
-                                    let _ = w.is_visible(); // wait until it has been shown
-                                    winpower::set_alpha(h, 0);
-                                    winpower::give_back_focus(h, prev);
-                                    winpower::cloak(h, false);
-                                    last_alpha = 0;
-                                } else {
-                                    let _ = w.show();
-                                }
-                                // the page may still have its animations paused
-                                // from when the window was last hidden
-                                let _ = w.eval(UNQUIET_JS);
-                            }
-                        } else if visible && !active && !held && last_active.elapsed() > std::time::Duration::from_secs(4) {
-                            target = 0.0;
-                        }
-                    }
-                    if target > fade {
-                        fade = (fade + 0.1).min(1.0);
-                    } else if target < fade {
-                        fade = (fade - 0.05).max(0.0);
-                        if fade <= 0.0 {
-                            let _ = w.hide();
-                            restore_focusable(w);
-                        }
-                    }
-                    fast = fade > 0.0 && fade < 1.0;
-                    let alpha = (base * fade).round().clamp(0.0, 255.0) as i32;
-                    // Re-apply regularly as well as on change: hiding and
-                    // showing the window (pop-up mode) can reset its opacity.
-                    if alpha != last_alpha || slow || (mini && POPUP.load(Ordering::SeqCst)) {
-                        if let Some(h) = hwnd {
-                            winpower::set_alpha(h, alpha as u8);
-                            last_alpha = alpha;
-                        }
-                    }
-                }
-            }
+            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let a = app.clone();
+            let st = state.clone();
+            let queued = app.run_on_main_thread(move || {
+                let fast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+                    tick_once(&a, &mut g)
+                }))
+                .unwrap_or(false);
+                let _ = tx.send(fast);
+            });
+            let fast = if queued.is_ok() {
+                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or(false)
+            } else {
+                false
+            };
             std::thread::sleep(std::time::Duration::from_millis(if fast { 50 } else { 250 }));
         }
     });
+}
+
+/// One pass of the tick (see `start_tick_thread`); true while a fade is running.
+fn tick_once<R: Runtime>(app: &AppHandle<R>, st: &mut TickState) -> bool {
+    let TickState {
+        mut last_slow,
+        mut last_quiet,
+        mut last_loop,
+        mut stage,
+        mut last_icon,
+        mut last_sig,
+        mut last_alpha,
+        mut last_active,
+        mut fade,
+        mut nolink,
+        mut active,
+    } = *st;
+    let win = app.get_webview_window("main");
+    let mut fast = false;
+
+    // after the PC slept the loop gap is large: restart the
+    // heartbeat clock so sleeping is not mistaken for a crash
+    if last_loop.elapsed() > std::time::Duration::from_secs(20) {
+        if let Ok(mut g) = LAST_BEAT.lock() {
+            if g.is_some() {
+                *g = Some(Instant::now());
+            }
+        }
+        stage = 0;
+    }
+    last_loop = Instant::now();
+
+    let slow = last_slow.map(|t| t.elapsed() >= std::time::Duration::from_millis(240)).unwrap_or(true);
+    if slow {
+        last_slow = Some(Instant::now());
+        let title = win.as_ref().and_then(|w| w.title().ok()).unwrap_or_default();
+        nolink = title.ends_with("(no link)");
+        active = !nolink && title != "Rdio Sherlock" && !title.is_empty();
+
+        ACTIVE.store(active, Ordering::SeqCst);
+        if last_quiet.map(|t| t.elapsed() >= std::time::Duration::from_secs(5)).unwrap_or(true) {
+            last_quiet = Some(Instant::now());
+            reload_quiet(app);
+        }
+
+        // crash watchdog (only once the pages have sent a heartbeat)
+        let age = LAST_BEAT.lock().ok().and_then(|g| g.map(|t| t.elapsed().as_secs()));
+        if let Some(age) = age {
+            if age < 40 {
+                stage = 0;
+            } else if age > 150 && stage == 0 {
+                stage = 1;
+                if let Some(w) = win.as_ref() {
+                    let _ = w.eval("location.reload()");
+                }
+            } else if age > 240 && stage == 1 {
+                stage = 2;
+                if recovery_restart_allowed(app) {
+                    relaunch_soon(app);
+                }
+            }
+        }
+        let changed = sync_mute(app);
+        let sn = snoozed();
+        let qn = quiet_now();
+        let sig = (sn, qn, MUTED.load(Ordering::SeqCst));
+        if changed || sig != last_sig {
+            last_sig = sig;
+            let _ = refresh_tray_menu(app);
+        }
+        // tray icon status: muted/snoozed red, quiet hours blue,
+        // no link amber, call playing green
+        let state = if sig.2 || sn { 2 } else if qn { 3 } else if nolink { 4 } else if active { 1 } else { 0 };
+        if state != last_icon {
+            last_icon = state;
+            if let (Some(tray), Some(img)) = (app.tray_by_id("tray"), status_icon(app, state)) {
+                let _ = tray.set_icon(Some(img));
+            }
+        }
+    }
+    if active {
+        last_active = Instant::now();
+    }
+
+    #[cfg(windows)]
+    if let Some(w) = win.as_ref() {
+        if let (Ok(size), Ok(sf)) = (w.inner_size(), w.scale_factor()) {
+            let mini = MINI_ON.load(Ordering::SeqCst) && (size.width as f64 / sf) < 450.0;
+            let pct = MINI_OPACITY.load(Ordering::SeqCst).clamp(30, 100) as f32;
+            let base = if mini { pct * 255.0 / 100.0 } else { 255.0 };
+            let hwnd = w.hwnd().ok().map(|h| h.0 as isize);
+            let mut target: f32 = 1.0;
+            // outside pop-up mode the window must behave normally again
+            if NOACT.load(Ordering::SeqCst) && !(mini && POPUP.load(Ordering::SeqCst)) {
+                restore_focusable(w);
+            }
+            if mini && POPUP.load(Ordering::SeqCst) {
+                // pop-up mode: fade in for a call, fade out afterwards
+                let held = POPUP_HOLD
+                    .lock()
+                    .map(|g| g.map(|t| t > Instant::now()).unwrap_or(false))
+                    .unwrap_or(false);
+                // something the person asked for (menu, audio list): normal focus
+                if held {
+                    restore_focusable(w);
+                }
+                let visible = w.is_visible().unwrap_or(true);
+                if active && !visible {
+                    if OVER_FULLSCREEN.load(Ordering::SeqCst) || !winpower::fullscreen_app_active() {
+                        fade = 0.0;
+                        if let Some(h) = hwnd {
+                            // Showing a window normally takes the keyboard
+                            // focus (interrupting typing in another app) and
+                            // resets its opacity, so it flashes in fully
+                            // before the fade starts. So: cloak it (nothing
+                            // is drawn), show it without focus, put the
+                            // opacity back to 0, then uncloak.
+                            let prev = winpower::foreground();
+                            winpower::cloak(h, true);
+                            winpower::set_alpha(h, 0);
+                            NOACT.store(true, Ordering::SeqCst);
+                            let _ = w.set_focusable(false);
+                            let _ = w.show();
+                            let _ = w.is_visible(); // wait until it has been shown
+                            winpower::set_alpha(h, 0);
+                            winpower::give_back_focus(h, prev);
+                            winpower::cloak(h, false);
+                            last_alpha = 0;
+                        } else {
+                            let _ = w.show();
+                        }
+                        // the page may still have its animations paused
+                        // from when the window was last hidden
+                        let _ = w.eval(UNQUIET_JS);
+                    }
+                } else if visible && !active && !held && last_active.elapsed() > std::time::Duration::from_secs(4) {
+                    target = 0.0;
+                }
+            }
+            if target > fade {
+                fade = (fade + 0.1).min(1.0);
+            } else if target < fade {
+                fade = (fade - 0.05).max(0.0);
+                if fade <= 0.0 {
+                    let _ = w.hide();
+                    restore_focusable(w);
+                }
+            }
+            fast = fade > 0.0 && fade < 1.0;
+            let alpha = (base * fade).round().clamp(0.0, 255.0) as i32;
+            // Re-apply regularly as well as on change: hiding and
+            // showing the window (pop-up mode) can reset its opacity.
+            if alpha != last_alpha || slow || (mini && POPUP.load(Ordering::SeqCst)) {
+                if let Some(h) = hwnd {
+                    winpower::set_alpha(h, alpha as u8);
+                    last_alpha = alpha;
+                }
+            }
+        }
+    }
+
+    *st = TickState {
+        last_slow,
+        last_quiet,
+        last_loop,
+        stage,
+        last_icon,
+        last_sig,
+        last_alpha,
+        last_active,
+        fade,
+        nolink,
+        active,
+    };
+    fast
 }
 
 fn flag_path<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<std::path::PathBuf> {
@@ -2420,10 +2497,16 @@ fn bring_to_front<R: Runtime>(w: &tauri::WebviewWindow<R>) {
     }
     let _ = w.set_focus();
     if !was_top {
-        let w2 = w.clone();
+        // The window is only touched on the main thread: this thread just waits.
+        let h = w.app_handle().clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(800));
-            let _ = w2.set_always_on_top(false);
+            let h2 = h.clone();
+            let _ = h.run_on_main_thread(move || {
+                if let Some(w) = h2.get_webview_window("main") {
+                    let _ = w.set_always_on_top(false);
+                }
+            });
         });
     }
 }
@@ -2620,7 +2703,18 @@ fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
 /// needlessly, least of all while the person has the menu open.
 static TRAY_SIG: Mutex<String> = Mutex::new(String::new());
 
+/// The thread the window and tray objects belong to (set once in setup).
+static MAIN_THREAD: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+
 fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    // Replacing the native menu happens on the main thread only, whoever asks.
+    if MAIN_THREAD.get().map(|id| *id != std::thread::current().id()).unwrap_or(false) {
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = refresh_tray_menu(&a);
+        });
+        return Ok(());
+    }
     let muted = MUTED.load(Ordering::SeqCst);
     let autostart_on = autostart_enabled();
     let sig = {
@@ -3267,6 +3361,7 @@ fn main() {
             }
         }))
         .setup(|app| {
+            let _ = MAIN_THREAD.set(std::thread::current().id());
             KEEP_AWAKE.store(load_keep_awake(app.handle()), Ordering::SeqCst);
             START_HIDDEN.store(load_flag(app.handle(), "start_hidden.txt", false), Ordering::SeqCst);
             AUTO_LIVE.store(load_flag(app.handle(), "auto_live.txt", true), Ordering::SeqCst);
