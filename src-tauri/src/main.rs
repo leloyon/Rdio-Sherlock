@@ -2059,6 +2059,8 @@ const INIT_SCRIPT: &str = r##"(function () {
           '.rdio-sb-mini:hover .inner{transform:scale(.6) translate(-2px,-2px);}' +
           '.rdio-sb-mini:hover svg{transform:scale(1.12);}' +
           '@media (max-width:1380px){html:not(.rdio-fs) .panel .mat-toolbar{height:104px!important;padding-top:36px!important;box-sizing:border-box!important;}}' +
+          '@media (max-width:1380px){html:not(.rdio-fs) rdio-app{--rdio-toolbar-height:104px!important;}html:not(.rdio-fs) rdio-app .panel .toolbar{padding-top:36px!important;box-sizing:border-box!important;}}' +
+          'html:not(.rdio-fs) rdio-dialog.statistics{padding-top:44px!important;box-sizing:border-box!important;}' +
           '@media (prefers-reduced-motion:reduce){.rdio-sb,.rdio-sb svg,.rdio-sb .inner{transition:none!important}#rdio-strip-btns,#rdio-mini-btn,.rdio-sb.pop{animation:none!important}}';
         (document.head || root).appendChild(css);
       }
