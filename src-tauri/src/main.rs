@@ -1416,14 +1416,14 @@ const AUDIO_SCRIPT: &str = r##"(function () {
   // the other clock, throws away old audio if it falls too far behind, and
   // fades in and out at every start and stop so there are no clicks.
   function makeFeeder(srcRate) {
-    var TARGET = 6144, MAX = 24576;
+    var TARGET = 9600, MAX = 38400;
     var q = [], head = 0, frac = 0, avail = 0, primed = false;
     var lastL = 0, lastR = 0, fade = 0, tailOn = false, tailK = 0;
     // a slow device (for example 16 kHz) needs more source audio per output
     // block, so the buffer grows with it
     function size(n, dstRate) {
       var need = Math.ceil(n * srcRate / dstRate) * 2 + 2048;
-      TARGET = Math.max(6144, need);
+      TARGET = Math.max(9600, need);
       MAX = TARGET * 4;
     }
     function trim(limit) {
@@ -1440,7 +1440,15 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         if (tailOn && ++tailK >= 48) tailOn = false;
       }
     }
+    var zeros = new Float32Array(0);
     return {
+      // a block from the tap: audio, or just a length of silence
+      message: function (d) {
+        if (d.z) {
+          if (zeros.length < d.z) zeros = new Float32Array(d.z);
+          this.push(zeros.subarray(0, d.z), zeros.subarray(0, d.z));
+        } else this.push(d.l, d.r);
+      },
       push: function (l, r) {
         q.push({ l: l, r: r });
         avail += l.length;
@@ -1491,8 +1499,8 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         super();
         this.ports = {};
         this.n = 0;
-        this.l = new Float32Array(1024);
-        this.r = new Float32Array(1024);
+        this.l = new Float32Array(4096);
+        this.r = new Float32Array(4096);
         this.zero = new Float32Array(128);
         var self = this;
         this.port.onmessage = function (e) {
@@ -1511,11 +1519,23 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         this.l.set(l, this.n);
         this.r.set(r, this.n);
         this.n += l.length;
-        if (this.n >= 512) {
-          var m = { l: this.l.slice(0, this.n), r: this.r.slice(0, this.n) };
+        if (this.n >= 2048) {
+          // Few, larger blocks keep the audio thread light (every allocation
+          // and message there risks a pop). Silence is sent as just a length,
+          // and real audio is handed over without copying.
+          var n = this.n, quiet = true;
+          for (var k = 0; k < n; k++) {
+            if (this.l[k] > 1e-5 || this.l[k] < -1e-5 || this.r[k] > 1e-5 || this.r[k] < -1e-5) { quiet = false; break; }
+          }
           this.n = 0;
           var ids = Object.keys(this.ports);
-          for (var i = 0; i < ids.length; i++) this.ports[ids[i]].postMessage(m);
+          if (quiet) {
+            for (var i = 0; i < ids.length; i++) this.ports[ids[i]].postMessage({ z: n });
+          } else {
+            for (var j = 0; j < ids.length; j++) {
+              this.ports[ids[j]].postMessage({ l: this.l.slice(0, n), r: this.r.slice(0, n) });
+            }
+          }
         }
         return true;
       }
@@ -1525,7 +1545,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         super();
         var f = this.f = makeFeeder(opts.processorOptions.srcRate);
         this.port.onmessage = function (e) {
-          if (e.data && e.data.port) e.data.port.onmessage = function (m) { f.push(m.data.l, m.data.r); };
+          if (e.data && e.data.port) e.data.port.onmessage = function (m) { f.message(m.data); };
         };
       }
       process(inputs, outputs) {
@@ -1639,7 +1659,7 @@ const AUDIO_SCRIPT: &str = r##"(function () {
         o.g.gain.value = lgain(o.devId);
         o.g.connect(ec.destination);
         sp.connect(o.g);
-        o.ch.port2.onmessage = function (m) { f.push(m.data.l, m.data.r); };
+        o.ch.port2.onmessage = function (m) { f.message(m.data); };
         o.node = sp;
       } catch (e) {}
     });
