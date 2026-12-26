@@ -1755,6 +1755,12 @@ const AUDIO_SCRIPT: &str = r##"(function () {
     var Orig = window[name];
     if (!Orig) return;
     var Wrapped = function (opts) {
+      // rdio-scanner v8 asks for a 'playback' context, which the browser feeds in large, uneven bursts.
+      // The copy sent to extra outputs needs steady blocks (6.6.3 used the default), so ask for the
+      // default instead; this only changes how often the browser calls for audio, not the sound.
+      try {
+        if (opts && opts.latencyHint === 'playback') opts = Object.assign({}, opts, { latencyHint: 'interactive' });
+      } catch (e) {}
       var c = new Orig(opts);
       var master = null;
       var real = null;
